@@ -5,6 +5,21 @@
 
 export const SEEKING_ALPHA_TYPE_KEYS = ['stock', 'etf', 'cef', 'mutual_fund', 'money_market', 'unknown']
 
+// Shown before the server's list (with counts) arrives, or if it fails.
+export const SEEKING_ALPHA_TYPE_LABELS = {
+  stock: 'Stocks',
+  etf: 'ETFs',
+  cef: 'Closed-end funds',
+  mutual_fund: 'Mutual funds',
+  money_market: 'Money market funds',
+  unknown: 'Unknown type',
+}
+
+export function seekingAlphaTypeOptions(serverTypes) {
+  if (Array.isArray(serverTypes) && serverTypes.length) return serverTypes
+  return SEEKING_ALPHA_TYPE_KEYS.map(key => ({ key, label: SEEKING_ALPHA_TYPE_LABELS[key], count: null }))
+}
+
 // category: '' (all), 'uncategorized' or a category id.
 // subcategory: '' (all) or a sub-category id.
 // types: the security type keys that are ticked. All ticked sends nothing, so

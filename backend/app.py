@@ -30503,41 +30503,59 @@ def _seeking_alpha_date(value):
 
 
 def _seeking_alpha_purchase_dates(conn, holdings, profile_ids):
-    """Give each holding row a purchase date and where it came from.
+    """Give each holding row the date its current position was bought.
 
-    In order: the holding's own purchase_date; its earliest BUY in the
-    ledger (the acquired date when one is recorded, which is when a
-    transferred lot was really bought); then import_date, when the holding
-    first reached this app, which is an estimate and is marked as one.
-    A holding with none of these keeps an empty date.
+    The holding's own purchase_date comes first; the ledger rollup keeps it
+    as the start of the position that is open now. Without it, the ledger
+    is replayed in date order the same way: a BUY that opens a position
+    starts its date, a SELL that closes it clears the date, and a lot with
+    an earlier acquired date (a transferred lot) moves it back. A holding
+    with neither keeps an empty date and the export leaves it out.
+    import_date is not used: imports and syncs overwrite it, so it says
+    when the holding was last loaded, not when it was bought.
     """
-    earliest_buy = {}
+    open_since = {}
     if profile_ids:
         ph = ",".join("?" * len(profile_ids))
         try:
-            buys = conn.execute(
-                f"""SELECT profile_id, UPPER(ticker) AS t, acquired_date, transaction_date
+            ledger = conn.execute(
+                f"""SELECT profile_id, UPPER(ticker) AS t, UPPER(transaction_type) AS kind,
+                           shares, acquired_date, transaction_date
                       FROM transactions
-                     WHERE profile_id IN ({ph}) AND UPPER(transaction_type) = 'BUY'""",
+                     WHERE profile_id IN ({ph}) AND UPPER(transaction_type) IN ('BUY', 'SELL')
+                     ORDER BY profile_id, UPPER(ticker), date(transaction_date),
+                              {_transaction_order_expression(conn)}, id""",
                 list(profile_ids),
             ).fetchall()
         except sqlite3.OperationalError:
-            buys = []
-        for buy in buys:
-            date = _seeking_alpha_date(buy["acquired_date"]) or _seeking_alpha_date(buy["transaction_date"])
-            key = (buy["profile_id"], buy["t"])
-            if date and (key not in earliest_buy or date < earliest_buy[key]):
-                earliest_buy[key] = date
+            ledger = []
+        positions = {}
+        for txn in ledger:
+            key = (txn["profile_id"], txn["t"])
+            qty, since = positions.get(key, (0.0, ""))
+            shares = abs(_num_or_zero(txn["shares"]))
+            traded = _seeking_alpha_date(txn["transaction_date"])
+            if txn["kind"] == "BUY":
+                acquired = _seeking_alpha_date(txn["acquired_date"]) or traded
+                if qty <= 1e-9:
+                    since = acquired
+                elif acquired and (not since or acquired < since):
+                    since = acquired
+                qty += shares
+            else:
+                qty = max(0.0, qty - shares)
+                if qty <= 1e-9:
+                    qty, since = 0.0, ""
+            positions[key] = (qty, since)
+        open_since = {key: since for key, (qty, since) in positions.items() if qty > 1e-9 and since}
     for row in holdings:
         ticker = str(row.get("ticker") or "").strip().upper()
-        for source, date in (
-            ("purchase_date", _seeking_alpha_date(row.get("purchase_date"))),
-            ("transactions", earliest_buy.get((row.get("profile_id"), ticker), "")),
-            ("import_date", _seeking_alpha_date(row.get("import_date"))),
-        ):
-            if date:
-                row["purchase_date"], row["date_source"] = date, source
-                break
+        own = _seeking_alpha_date(row.get("purchase_date"))
+        if own:
+            row["purchase_date"], row["date_source"] = own, "purchase_date"
+        elif open_since.get((row.get("profile_id"), ticker)):
+            row["purchase_date"] = open_since[(row.get("profile_id"), ticker)]
+            row["date_source"] = "transactions"
         else:
             row["purchase_date"], row["date_source"] = "", None
     return holdings
@@ -30545,13 +30563,13 @@ def _seeking_alpha_purchase_dates(conn, holdings, profile_ids):
 
 def _combine_seeking_alpha_holdings(rows):
     """One row per ticker across accounts: shares summed, cost per share
-    weighted by cost (total cost / total shares), earliest purchase date
-    (with the source of that date).
+    weighted by cost (total cost / total shares), earliest purchase date.
 
     An account with no recorded cost adds its shares to the quantity but
     stays out of the cost per share, which is then the cost of the shares
-    whose cost is known; with no known cost at all it is None, and the
-    export leaves the holding out.
+    whose cost is known, and the row is marked cost_partial so the preview
+    can say so; with no known cost at all it is None, and the export leaves
+    the holding out.
     """
     combined = {}
     for row in rows:
@@ -30561,7 +30579,7 @@ def _combine_seeking_alpha_holdings(rows):
             continue
         merged = combined.setdefault(ticker, {
             "ticker": ticker, "quantity": 0.0, "cost": 0.0, "costed_quantity": 0.0,
-            "date": "", "date_source": None, "description": row.get("description"),
+            "uncosted_quantity": 0.0, "date": "", "description": row.get("description"),
             "classification_type": row.get("classification_type"), "profile_ids": set(),
         })
         merged["quantity"] += qty
@@ -30569,16 +30587,20 @@ def _combine_seeking_alpha_holdings(rows):
         if cost > 0:
             merged["cost"] += cost
             merged["costed_quantity"] += qty
+        else:
+            merged["uncosted_quantity"] += qty
         date = _seeking_alpha_date(row.get("purchase_date"))
         if date and (not merged["date"] or date < merged["date"]):
-            merged["date"], merged["date_source"] = date, row.get("date_source")
+            merged["date"] = date
         for key in ("description", "classification_type"):
             if merged[key] in (None, "") and row.get(key) not in (None, ""):
                 merged[key] = row.get(key)
         merged["profile_ids"].add(row.get("profile_id"))
     for merged in combined.values():
         costed = merged.pop("costed_quantity")
+        uncosted = merged.pop("uncosted_quantity")
         merged["cost_per_share"] = merged["cost"] / costed if costed > 0 else None
+        merged["cost_partial"] = costed > 0 and uncosted > 0
         if costed <= 0:
             merged["cost"] = None
     return [combined[t] for t in sorted(combined)]
@@ -30643,7 +30665,7 @@ def _seeking_alpha_export_data():
         basis_total = _basis_total_expr("")
         holdings = [dict(r) for r in conn.execute(
             f"""SELECT profile_id, ticker, description, classification_type, quantity,
-                       {basis_total} AS purchase_value, purchase_date, import_date
+                       {basis_total} AS purchase_value, purchase_date
                   FROM all_account_info
                  WHERE profile_id IN ({ph}) AND IFNULL(quantity, 0) > 0
                  ORDER BY profile_id, ticker""",
@@ -30673,18 +30695,6 @@ def _seeking_alpha_export_data():
     if sub_keep is not None:
         rows = [r for r in rows if r["ticker"] in sub_keep]
 
-    # Counts per type before the type filter, so the screen can show what
-    # each box would add back.
-    type_counts = {}
-    for r in rows:
-        type_counts[r["type"]] = type_counts.get(r["type"], 0) + 1
-
-    types_param = {p.strip().lower() for p in request.args.get("types", "").split(",") if p.strip()}
-    wanted_types = (types_param & _SEEKING_ALPHA_TYPE_KEYS) if types_param else set(_SEEKING_ALPHA_TYPE_KEYS)
-    if str(request.args.get("exclude_mutual_funds", "")).strip().lower() in {"1", "true", "yes", "on"}:
-        wanted_types.discard("mutual_fund")
-    rows = [r for r in rows if r["type"] in wanted_types]
-
     exportable, excluded = [], []
     for r in rows:
         reasons = []
@@ -30693,9 +30703,23 @@ def _seeking_alpha_export_data():
         if not r["date"]:
             reasons.append("no purchase date")
         if reasons:
-            excluded.append({"symbol": r["ticker"], "description": r["description"], "reason": " and ".join(reasons)})
+            excluded.append({"symbol": r["ticker"], "description": r["description"],
+                             "type": r["type"], "reason": " and ".join(reasons)})
         else:
             exportable.append(r)
+
+    # Counts per type before the type filter, so the screen can show what
+    # each box would add back; only holdings that can be exported count.
+    type_counts = {}
+    for r in exportable:
+        type_counts[r["type"]] = type_counts.get(r["type"], 0) + 1
+
+    types_param = {p.strip().lower() for p in request.args.get("types", "").split(",") if p.strip()}
+    wanted_types = (types_param & _SEEKING_ALPHA_TYPE_KEYS) if types_param else set(_SEEKING_ALPHA_TYPE_KEYS)
+    if str(request.args.get("exclude_mutual_funds", "")).strip().lower() in {"1", "true", "yes", "on"}:
+        wanted_types.discard("mutual_fund")
+    exportable = [r for r in exportable if r["type"] in wanted_types]
+    excluded = [x for x in excluded if x["type"] in wanted_types]
 
     return {
         "is_aggregate": is_agg,
@@ -30708,6 +30732,17 @@ def _seeking_alpha_export_data():
         ],
         "max_rows": _SEEKING_ALPHA_MAX_ROWS,
     }
+
+
+# Broker files spell some symbols in ways a quote site may not: punctuation
+# for share classes (BRK-B, BRK/B, BRK.B) and preferreds with the
+# punctuation stripped (CODI^B becomes CODIPRB, see diversification.py).
+# The export keeps the stored spelling and the preview asks for a check.
+_SEEKING_ALPHA_CHECK_SYMBOL_RE = re.compile(r"[^A-Z0-9]|^[A-Z]{2,5}PR[A-Z]$")
+
+
+def _seeking_alpha_symbol_needs_check(symbol):
+    return bool(_SEEKING_ALPHA_CHECK_SYMBOL_RE.search(str(symbol or "").strip().upper()))
 
 
 def _format_seeking_alpha_number(value, places):
@@ -30734,7 +30769,8 @@ def export_seeking_alpha_preview():
         {
             "symbol": r["ticker"], "description": r["description"], "type": r["type"],
             "quantity": r["quantity"], "cost_per_share": r["cost_per_share"], "date": r["date"],
-            "date_estimated": r["date_source"] == "import_date",
+            "cost_partial": r["cost_partial"],
+            "check_symbol": _seeking_alpha_symbol_needs_check(r["ticker"]),
             "accounts": len(r["profile_ids"]),
         }
         for r in data["rows"]
@@ -30743,7 +30779,8 @@ def export_seeking_alpha_preview():
         "rows": rows,
         "count": len(rows),
         "over_limit": len(rows) > data["max_rows"],
-        "estimated_dates": sum(1 for r in rows if r["date_estimated"]),
+        "partial_cost": sum(1 for r in rows if r["cost_partial"]),
+        "check_symbols": [r["symbol"] for r in rows if r["check_symbol"]],
         "excluded": data["excluded"],
         "categories": data["categories"],
         "types": data["types"],

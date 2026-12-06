@@ -35,32 +35,33 @@ class SeekingAlphaExportTest(unittest.TestCase):
             "INSERT INTO subcategories (id, category_id, name, profile_id) VALUES (?, ?, ?, ?)",
             [(100, 10, "Covered calls", 2), (200, 20, "Covered calls", 3), (201, 20, "BDCs", 3)],
         )
-        # ticker, account, shares, total cost, purchase date, import date
-        for ticker, pid, qty, cost, date, imported in (
-            ("AAA", 2, 80, 4000, "2025-03-01", None),
-            ("AAA", 3, 20, 1100, "2024-06-15", None),
-            ("BBB", 2, 10, 960, "2025-01-02", None),
-            # No purchase date: the ledger's earliest buy supplies it.
-            ("CCC", 3, 50, 1000, None, "2025-09-01 10:00:00"),
-            ("FUNDX", 2, 12.5, 250, "2023-02-08", None),
-            ("NOCOST", 2, 5, None, None, None),
-            ("ZERO", 2, 0, 100, None, None),
-            # Nothing but the import date: an estimate.
-            ("ABCXX", 3, 1000, 1000, None, "2025-09-01 10:00:00"),
+        # ticker, account, shares, total cost, purchase date
+        for ticker, pid, qty, cost, date in (
+            ("AAA", 2, 80, 4000, "2025-03-01"),
+            ("AAA", 3, 20, 1100, "2024-06-15"),
+            ("BBB", 2, 10, 960, "2025-01-02"),
+            # No purchase date: the buy and sell history supplies it.
+            ("CCC", 3, 50, 1000, None),
+            ("FUNDX", 2, 12.5, 250, "2023-02-08"),
+            ("NOCOST", 2, 5, None, None),
+            ("ZERO", 2, 0, 100, None),
+            ("ABCXX", 3, 1000, 1000, "2025-09-01"),
         ):
             conn.execute(
                 "INSERT INTO all_account_info (ticker, profile_id, description, quantity, purchase_value, "
-                "purchase_date, import_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (ticker, pid, f"{ticker} fund", qty, cost, date, imported),
+                "purchase_date) VALUES (?, ?, ?, ?, ?, ?)",
+                (ticker, pid, f"{ticker} fund", qty, cost, date),
             )
         conn.executemany(
             "INSERT INTO transactions (ticker, profile_id, transaction_type, transaction_date, shares, "
             "acquired_date) VALUES (?, ?, ?, ?, ?, ?)",
             [
-                ("CCC", 3, "BUY", "2024-01-10", 30, None),
+                # An earlier position, closed out before the current one opened.
+                ("CCC", 3, "BUY", "2018-02-01", 20, None),
+                ("CCC", 3, "SELL", "2020-06-01", 20, None),
+                ("CCC", 3, "BUY", "2025-01-10", 30, None),
                 # A transferred lot: bought earlier than it reached this account.
-                ("CCC", 3, "BUY", "2024-03-01", 20, "2022-05-05"),
-                ("CCC", 3, "SELL", "2021-01-01", 5, None),
+                ("CCC", 3, "BUY", "2025-03-01", 20, "2022-05-05"),
             ],
         )
         conn.executemany(
@@ -130,15 +131,60 @@ class SeekingAlphaExportTest(unittest.TestCase):
             [("NOCOST", "no recorded cost and no purchase date")],
         )
 
-    def test_purchase_date_falls_back_to_earliest_buy_then_import_date(self):
-        rows = self._rows("profile_id=3")
-        # The transferred lot's acquired date beats both buy dates; the SELL is ignored.
-        self.assertEqual(rows["CCC"][3], "2022-05-05")
-        self.assertEqual(rows["ABCXX"][3], "2025-09-01")
-        preview = {r["symbol"]: r for r in self._preview("profile_id=3")["rows"]}
-        self.assertFalse(preview["CCC"]["date_estimated"])
-        self.assertTrue(preview["ABCXX"]["date_estimated"])
-        self.assertEqual(self._preview("profile_id=3")["estimated_dates"], 1)
+    def test_purchase_date_comes_from_the_open_position_in_the_ledger(self):
+        # The transferred lot's acquired date is the earliest open share.
+        self.assertEqual(self._rows("profile_id=3")["CCC"][3], "2022-05-05")
+        conn = self._get_connection()
+        conn.execute("DELETE FROM transactions WHERE acquired_date IS NOT NULL")
+        conn.commit()
+        conn.close()
+        # The 2018 buy was sold out in 2020; the current position opened in 2025.
+        self.assertEqual(self._rows("profile_id=3")["CCC"][3], "2025-01-10")
+
+    def test_a_closed_ledger_position_gives_no_date(self):
+        conn = self._get_connection()
+        conn.execute("DELETE FROM transactions WHERE transaction_date >= '2025-01-01'")
+        conn.commit()
+        conn.close()
+        excluded = {x["symbol"]: x["reason"] for x in self._preview("profile_id=3")["excluded"]}
+        self.assertEqual(excluded, {"CCC": "no purchase date"})
+
+    def test_import_date_is_not_used_as_a_purchase_date(self):
+        conn = self._get_connection()
+        conn.execute(
+            "INSERT INTO all_account_info (ticker, profile_id, quantity, purchase_value, import_date) "
+            "VALUES ('IMP', 3, 5, 50, '2026-11-26')"
+        )
+        conn.commit()
+        conn.close()
+        self.assertNotIn("IMP", self._rows("profile_id=3"))
+        excluded = {x["symbol"]: x["reason"] for x in self._preview("profile_id=3")["excluded"]}
+        self.assertEqual(excluded, {"IMP": "no purchase date"})
+
+    def test_aggregate_keeps_the_earliest_real_date(self):
+        conn = self._get_connection()
+        conn.execute(
+            "INSERT INTO all_account_info (ticker, profile_id, quantity, purchase_value, import_date) "
+            "VALUES ('BBB', 3, 5, 500, '2020-01-01')"
+        )
+        conn.commit()
+        conn.close()
+        # The other account's import date is older but is not a purchase date.
+        self.assertEqual(self._rows("aggregate_id=9")["BBB"][3], "2025-01-02")
+
+    def test_symbols_that_brokers_spell_differently_are_flagged(self):
+        conn = self._get_connection()
+        conn.executemany(
+            "INSERT INTO all_account_info (ticker, profile_id, quantity, purchase_value, purchase_date) "
+            "VALUES (?, 2, 1, 10, '2025-01-01')",
+            [("BRK-B",), ("CODIPRB",)],
+        )
+        conn.commit()
+        conn.close()
+        preview = self._preview("profile_id=2")
+        self.assertEqual(sorted(preview["check_symbols"]), ["BRK-B", "CODIPRB"])
+        # The stored spelling is still what the file holds.
+        self.assertIn("BRK-B", self._rows("profile_id=2"))
 
     def test_more_than_500_holdings_is_refused_not_truncated(self):
         conn = self._get_connection()
@@ -180,6 +226,10 @@ class SeekingAlphaExportTest(unittest.TestCase):
         conn.close()
         # 40 shares held; the cost per share is the 10 whose cost is known.
         self.assertEqual(self._rows("aggregate_id=9")["BBB"][:3], ["BBB", "40", "96"])
+        preview = self._preview("aggregate_id=9")
+        self.assertEqual(preview["partial_cost"], 1)
+        flagged = {r["symbol"] for r in preview["rows"] if r["cost_partial"]}
+        self.assertEqual(flagged, {"BBB"})
 
     def test_exclude_mutual_funds(self):
         rows = self._rows("profile_id=2&exclude_mutual_funds=1")
@@ -191,8 +241,9 @@ class SeekingAlphaExportTest(unittest.TestCase):
         self.assertEqual(set(self._rows("aggregate_id=9&types=unknown")), set())
         self.assertEqual([x["symbol"] for x in self._preview("aggregate_id=9&types=unknown")["excluded"]], ["NOCOST"])
         types = {t["key"]: t["count"] for t in self._preview("aggregate_id=9&types=stock")["types"]}
+        # NOCOST (unknown type) cannot be exported, so it is not counted.
         self.assertEqual(types, {"stock": 1, "etf": 1, "cef": 1, "mutual_fund": 1,
-                                 "money_market": 1, "unknown": 1})
+                                 "money_market": 1, "unknown": 0})
 
     def test_no_ticked_types_exports_nothing(self):
         _text, table, _res = self._csv("aggregate_id=9&types=none")

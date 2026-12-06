@@ -5,6 +5,7 @@ import {
   SEEKING_ALPHA_TYPE_KEYS,
   buildSeekingAlphaQuery,
   formatSeekingAlphaNumber,
+  seekingAlphaTypeOptions,
   subcategoryChoices,
 } from './seekingAlphaExport.js'
 
@@ -52,4 +53,14 @@ test('numbers format with blank for a missing cost', () => {
   assert.equal(formatSeekingAlphaNumber(12.5, 6), '12.5')
   assert.equal(formatSeekingAlphaNumber(51.123456, 4), '51.1235')
   assert.equal(formatSeekingAlphaNumber(null, 4), '')
+})
+
+test('type options fall back to readable labels without counts', () => {
+  const fallback = seekingAlphaTypeOptions(undefined)
+  assert.deepEqual(fallback.map(t => t.label), [
+    'Stocks', 'ETFs', 'Closed-end funds', 'Mutual funds', 'Money market funds', 'Unknown type',
+  ])
+  assert.ok(fallback.every(t => t.count === null))
+  const server = [{ key: 'etf', label: 'ETFs', count: 3 }]
+  assert.equal(seekingAlphaTypeOptions(server), server)
 })
