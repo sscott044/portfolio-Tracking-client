@@ -1,4 +1,4 @@
-"""Seeking Alpha CSV export: Symbol, Quantity, Cost (per share), Date."""
+"""Seeking Alpha CSV export: Symbol, Quantity, Cost (per share), Date, all required."""
 
 import csv
 import io
@@ -35,22 +35,34 @@ class SeekingAlphaExportTest(unittest.TestCase):
             "INSERT INTO subcategories (id, category_id, name, profile_id) VALUES (?, ?, ?, ?)",
             [(100, 10, "Covered calls", 2), (200, 20, "Covered calls", 3), (201, 20, "BDCs", 3)],
         )
-        # ticker, account, shares, total cost, purchase date
-        for ticker, pid, qty, cost, date in (
-            ("AAA", 2, 80, 4000, "2025-03-01"),
-            ("AAA", 3, 20, 1100, "2024-06-15"),
-            ("BBB", 2, 10, 960, "2025-01-02"),
-            ("CCC", 3, 50, 1000, None),
-            ("FUNDX", 2, 12.5, 250, "2023-02-08"),
-            ("NOCOST", 2, 5, None, None),
-            ("ZERO", 2, 0, 100, None),
-            ("ABCXX", 3, 1000, 1000, None),
+        # ticker, account, shares, total cost, purchase date, import date
+        for ticker, pid, qty, cost, date, imported in (
+            ("AAA", 2, 80, 4000, "2025-03-01", None),
+            ("AAA", 3, 20, 1100, "2024-06-15", None),
+            ("BBB", 2, 10, 960, "2025-01-02", None),
+            # No purchase date: the ledger's earliest buy supplies it.
+            ("CCC", 3, 50, 1000, None, "2025-09-01 10:00:00"),
+            ("FUNDX", 2, 12.5, 250, "2023-02-08", None),
+            ("NOCOST", 2, 5, None, None, None),
+            ("ZERO", 2, 0, 100, None, None),
+            # Nothing but the import date: an estimate.
+            ("ABCXX", 3, 1000, 1000, None, "2025-09-01 10:00:00"),
         ):
             conn.execute(
                 "INSERT INTO all_account_info (ticker, profile_id, description, quantity, purchase_value, "
-                "purchase_date) VALUES (?, ?, ?, ?, ?, ?)",
-                (ticker, pid, f"{ticker} fund", qty, cost, date),
+                "purchase_date, import_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ticker, pid, f"{ticker} fund", qty, cost, date, imported),
             )
+        conn.executemany(
+            "INSERT INTO transactions (ticker, profile_id, transaction_type, transaction_date, shares, "
+            "acquired_date) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("CCC", 3, "BUY", "2024-01-10", 30, None),
+                # A transferred lot: bought earlier than it reached this account.
+                ("CCC", 3, "BUY", "2024-03-01", 20, "2022-05-05"),
+                ("CCC", 3, "SELL", "2021-01-01", 5, None),
+            ],
+        )
         conn.executemany(
             "INSERT INTO fund_holdings_meta (fund_ticker, security_type) VALUES (?, ?)",
             [("AAA", "ETF"), ("BBB", "EQUITY"), ("CCC", "CEF"), ("FUNDX", "MUTUALFUND"),
@@ -107,19 +119,53 @@ class SeekingAlphaExportTest(unittest.TestCase):
         self.assertEqual(rows["BBB"], ["BBB", "10", "96", "2025-01-02"])
         self.assertEqual(rows["FUNDX"], ["FUNDX", "12.5", "20", "2023-02-08"])
 
-    def test_zero_quantity_is_skipped_and_missing_cost_is_blank(self):
+    def test_zero_quantity_is_skipped_and_a_holding_missing_a_column_is_left_out(self):
         rows = self._rows("profile_id=2")
         self.assertNotIn("ZERO", rows)
-        self.assertEqual(rows["NOCOST"], ["NOCOST", "5", "", ""])
-        self.assertEqual(self._preview("profile_id=2")["missing_cost"], 1)
+        self.assertNotIn("NOCOST", rows)
+        self.assertTrue(all(all(cell != "" for cell in row) for row in rows.values()))
+        excluded = self._preview("profile_id=2")["excluded"]
+        self.assertEqual(
+            [(x["symbol"], x["reason"]) for x in excluded],
+            [("NOCOST", "no recorded cost and no purchase date")],
+        )
+
+    def test_purchase_date_falls_back_to_earliest_buy_then_import_date(self):
+        rows = self._rows("profile_id=3")
+        # The transferred lot's acquired date beats both buy dates; the SELL is ignored.
+        self.assertEqual(rows["CCC"][3], "2022-05-05")
+        self.assertEqual(rows["ABCXX"][3], "2025-09-01")
+        preview = {r["symbol"]: r for r in self._preview("profile_id=3")["rows"]}
+        self.assertFalse(preview["CCC"]["date_estimated"])
+        self.assertTrue(preview["ABCXX"]["date_estimated"])
+        self.assertEqual(self._preview("profile_id=3")["estimated_dates"], 1)
+
+    def test_more_than_500_holdings_is_refused_not_truncated(self):
+        conn = self._get_connection()
+        conn.executemany(
+            "INSERT INTO all_account_info (ticker, profile_id, quantity, purchase_value, purchase_date) "
+            "VALUES (?, 3, 1, 10, '2025-01-01')",
+            [(f"T{i:03d}",) for i in range(500)],
+        )
+        conn.commit()
+        conn.close()
+        preview = self._preview("profile_id=3")
+        self.assertTrue(preview["over_limit"])
+        self.assertEqual(preview["max_rows"], 500)
+        res = self.client.get("/api/export/seeking-alpha/csv?profile_id=3")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("at most 500", res.get_json()["error"])
+        # Narrowed to 500 or fewer, it downloads.
+        self.assertEqual(len(self._rows("profile_id=3&types=unknown")), 500)
 
     def test_single_account_reads_only_that_account(self):
         self.assertEqual(set(self._rows("profile_id=3")), {"AAA", "CCC", "ABCXX"})
+        self.assertFalse(self._preview("profile_id=3")["over_limit"])
         self.assertEqual(self._rows("profile_id=3")["AAA"], ["AAA", "20", "55", "2024-06-15"])
 
     def test_aggregate_merges_a_ticker_into_one_cost_weighted_row(self):
         rows = self._rows("aggregate_id=9")
-        self.assertEqual(set(rows), {"AAA", "BBB", "CCC", "FUNDX", "NOCOST", "ABCXX"})
+        self.assertEqual(set(rows), {"AAA", "BBB", "CCC", "FUNDX", "ABCXX"})
         # 100 shares for 5100: 51.00, not the 52.50 average of 50 and 55.
         self.assertEqual(rows["AAA"], ["AAA", "100", "51", "2024-06-15"])
         preview = {r["symbol"]: r for r in self._preview("aggregate_id=9")["rows"]}
@@ -142,7 +188,8 @@ class SeekingAlphaExportTest(unittest.TestCase):
 
     def test_type_filter(self):
         self.assertEqual(set(self._rows("aggregate_id=9&types=etf,cef")), {"AAA", "CCC"})
-        self.assertEqual(set(self._rows("aggregate_id=9&types=unknown")), {"NOCOST"})
+        self.assertEqual(set(self._rows("aggregate_id=9&types=unknown")), set())
+        self.assertEqual([x["symbol"] for x in self._preview("aggregate_id=9&types=unknown")["excluded"]], ["NOCOST"])
         types = {t["key"]: t["count"] for t in self._preview("aggregate_id=9&types=stock")["types"]}
         self.assertEqual(types, {"stock": 1, "etf": 1, "cef": 1, "mutual_fund": 1,
                                  "money_market": 1, "unknown": 1})
@@ -161,7 +208,10 @@ class SeekingAlphaExportTest(unittest.TestCase):
 
     def test_category_filter_on_one_account(self):
         self.assertEqual(set(self._rows("profile_id=2&category=11")), {"BBB", "FUNDX"})
-        self.assertEqual(set(self._rows("profile_id=2&category=uncategorized")), {"NOCOST"})
+        self.assertEqual(set(self._rows("profile_id=2&category=uncategorized")), set())
+        self.assertEqual(
+            [x["symbol"] for x in self._preview("profile_id=2&category=uncategorized")["excluded"]], ["NOCOST"],
+        )
         self.assertEqual(set(self._rows("profile_id=2&category=11&exclude_mutual_funds=1")), {"BBB"})
 
     def test_subcategory_filter_on_one_account(self):

@@ -30418,13 +30418,15 @@ def export_holdings_csv():
 
 # ── Seeking Alpha portfolio export ──────────────────────────────────────────
 #
-# Seeking Alpha's "Import portfolio from CSV" (help.seekingalpha.com, "How to
-# import/upload a portfolio using a CSV file") takes four columns, Symbol,
-# Quantity, Cost and Date (YYYY-MM-DD), with Cost per share as in its example
-# sheet, and at most 500 holdings per file.
+# Seeking Alpha's "Upload Portfolio" dialog takes a CSV of four columns, all
+# required, in this order: ticker symbol, quantity of shares, cost per share
+# and date purchased; at most 500 tickers and 200 KB per file. Its help article
+# ("How to import/upload a portfolio using a CSV file") names them Symbol,
+# Quantity, Cost and Date (YYYY-MM-DD), which is the header row used here.
 
 _SEEKING_ALPHA_HEADERS = ("Symbol", "Quantity", "Cost", "Date")
 _SEEKING_ALPHA_MAX_ROWS = 500
+_SEEKING_ALPHA_MAX_BYTES = 200 * 1024
 
 # Security types, in the order the export screen lists them. The keys are
 # what ?types= takes.
@@ -30500,13 +30502,56 @@ def _seeking_alpha_date(value):
     return ""
 
 
+def _seeking_alpha_purchase_dates(conn, holdings, profile_ids):
+    """Give each holding row a purchase date and where it came from.
+
+    In order: the holding's own purchase_date; its earliest BUY in the
+    ledger (the acquired date when one is recorded, which is when a
+    transferred lot was really bought); then import_date, when the holding
+    first reached this app, which is an estimate and is marked as one.
+    A holding with none of these keeps an empty date.
+    """
+    earliest_buy = {}
+    if profile_ids:
+        ph = ",".join("?" * len(profile_ids))
+        try:
+            buys = conn.execute(
+                f"""SELECT profile_id, UPPER(ticker) AS t, acquired_date, transaction_date
+                      FROM transactions
+                     WHERE profile_id IN ({ph}) AND UPPER(transaction_type) = 'BUY'""",
+                list(profile_ids),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            buys = []
+        for buy in buys:
+            date = _seeking_alpha_date(buy["acquired_date"]) or _seeking_alpha_date(buy["transaction_date"])
+            key = (buy["profile_id"], buy["t"])
+            if date and (key not in earliest_buy or date < earliest_buy[key]):
+                earliest_buy[key] = date
+    for row in holdings:
+        ticker = str(row.get("ticker") or "").strip().upper()
+        for source, date in (
+            ("purchase_date", _seeking_alpha_date(row.get("purchase_date"))),
+            ("transactions", earliest_buy.get((row.get("profile_id"), ticker), "")),
+            ("import_date", _seeking_alpha_date(row.get("import_date"))),
+        ):
+            if date:
+                row["purchase_date"], row["date_source"] = date, source
+                break
+        else:
+            row["purchase_date"], row["date_source"] = "", None
+    return holdings
+
+
 def _combine_seeking_alpha_holdings(rows):
     """One row per ticker across accounts: shares summed, cost per share
-    weighted by cost (total cost / total shares), earliest purchase date.
+    weighted by cost (total cost / total shares), earliest purchase date
+    (with the source of that date).
 
     An account with no recorded cost adds its shares to the quantity but
     stays out of the cost per share, which is then the cost of the shares
-    whose cost is known; with no known cost at all it is blank.
+    whose cost is known; with no known cost at all it is None, and the
+    export leaves the holding out.
     """
     combined = {}
     for row in rows:
@@ -30516,7 +30561,7 @@ def _combine_seeking_alpha_holdings(rows):
             continue
         merged = combined.setdefault(ticker, {
             "ticker": ticker, "quantity": 0.0, "cost": 0.0, "costed_quantity": 0.0,
-            "date": "", "description": row.get("description"),
+            "date": "", "date_source": None, "description": row.get("description"),
             "classification_type": row.get("classification_type"), "profile_ids": set(),
         })
         merged["quantity"] += qty
@@ -30526,7 +30571,7 @@ def _combine_seeking_alpha_holdings(rows):
             merged["costed_quantity"] += qty
         date = _seeking_alpha_date(row.get("purchase_date"))
         if date and (not merged["date"] or date < merged["date"]):
-            merged["date"] = date
+            merged["date"], merged["date_source"] = date, row.get("date_source")
         for key in ("description", "classification_type"):
             if merged[key] in (None, "") and row.get(key) not in (None, ""):
                 merged[key] = row.get(key)
@@ -30585,6 +30630,10 @@ def _seeking_alpha_export_data():
     subcategory (ids, nested ones included), types (type keys) and
     exclude_mutual_funds=1. Cost per share is the purchase value under the
     header's basis selector (basis_mode) divided by the shares.
+
+    Seeking Alpha requires every column, so a holding that passes the
+    filters but has no cost or no purchase date is returned under
+    "excluded" with the reason, not written with a blank.
     """
     is_agg, profile_ids = get_profile_filter()
     conn = get_connection()
@@ -30594,12 +30643,13 @@ def _seeking_alpha_export_data():
         basis_total = _basis_total_expr("")
         holdings = [dict(r) for r in conn.execute(
             f"""SELECT profile_id, ticker, description, classification_type, quantity,
-                       {basis_total} AS purchase_value, purchase_date
+                       {basis_total} AS purchase_value, purchase_date, import_date
                   FROM all_account_info
                  WHERE profile_id IN ({ph}) AND IFNULL(quantity, 0) > 0
                  ORDER BY profile_id, ticker""",
             list(profile_ids),
         ).fetchall()]
+        _seeking_alpha_purchase_dates(conn, holdings, profile_ids)
         rows = _combine_seeking_alpha_holdings(holdings)
         categories, cats_by_ticker, sub_tickers = _seeking_alpha_category_filter(conn, is_agg, profile_ids)
         sub_ids = _parse_id_list(request.args.get("subcategory", ""))
@@ -30635,9 +30685,22 @@ def _seeking_alpha_export_data():
         wanted_types.discard("mutual_fund")
     rows = [r for r in rows if r["type"] in wanted_types]
 
+    exportable, excluded = [], []
+    for r in rows:
+        reasons = []
+        if r["cost_per_share"] is None:
+            reasons.append("no recorded cost")
+        if not r["date"]:
+            reasons.append("no purchase date")
+        if reasons:
+            excluded.append({"symbol": r["ticker"], "description": r["description"], "reason": " and ".join(reasons)})
+        else:
+            exportable.append(r)
+
     return {
         "is_aggregate": is_agg,
-        "rows": rows,
+        "rows": exportable,
+        "excluded": excluded,
         "categories": categories,
         "types": [
             {"key": key, "label": label, "count": type_counts.get(key, 0)}
@@ -30671,6 +30734,7 @@ def export_seeking_alpha_preview():
         {
             "symbol": r["ticker"], "description": r["description"], "type": r["type"],
             "quantity": r["quantity"], "cost_per_share": r["cost_per_share"], "date": r["date"],
+            "date_estimated": r["date_source"] == "import_date",
             "accounts": len(r["profile_ids"]),
         }
         for r in data["rows"]
@@ -30678,7 +30742,9 @@ def export_seeking_alpha_preview():
     return jsonify({
         "rows": rows,
         "count": len(rows),
-        "missing_cost": sum(1 for r in rows if r["cost_per_share"] is None),
+        "over_limit": len(rows) > data["max_rows"],
+        "estimated_dates": sum(1 for r in rows if r["date_estimated"]),
+        "excluded": data["excluded"],
         "categories": data["categories"],
         "types": data["types"],
         "max_rows": data["max_rows"],
@@ -30694,10 +30760,19 @@ def export_seeking_alpha_csv():
     from io import StringIO, BytesIO
 
     data = _seeking_alpha_export_data()
+    # Seeking Alpha refuses a file over its limits; cutting rows off quietly
+    # would import a partial portfolio, so the export stops and says why.
+    if len(data["rows"]) > _SEEKING_ALPHA_MAX_ROWS:
+        return jsonify({"error": (
+            f"{len(data['rows'])} holdings match these filters, and Seeking Alpha takes at most "
+            f"{_SEEKING_ALPHA_MAX_ROWS} per file. Narrow the filters and export in parts."
+        )}), 400
     buf = StringIO()
     writer = csv.DictWriter(buf, fieldnames=list(_SEEKING_ALPHA_HEADERS), lineterminator="\n")
     writer.writeheader()
     writer.writerows(_seeking_alpha_csv_row(r) for r in data["rows"])
+    if len(buf.getvalue().encode("utf-8")) > _SEEKING_ALPHA_MAX_BYTES:
+        return jsonify({"error": "The file would be over Seeking Alpha's 200 KB limit. Narrow the filters and export in parts."}), 400
 
     conn = get_connection()
     try:

@@ -103,7 +103,8 @@ export default function Export() {
     ? subcategoryChoices(saCategories, saCategory)
     : []
   const saRows = saPreview?.rows || []
-  const saOverLimit = saPreview && saPreview.count > saPreview.max_rows
+  const saOverLimit = Boolean(saPreview?.over_limit)
+  const saExcluded = saPreview?.excluded || []
 
   const handleExport = async (format) => {
     setLoading(format)
@@ -297,7 +298,9 @@ export default function Export() {
         <h2>Export for Seeking Alpha</h2>
         <p style={{ color: 'var(--text-dim-2)', marginBottom: '1rem' }}>
           Download a CSV for Seeking Alpha&apos;s portfolio import (New Portfolio &rarr; Upload File):
-          Symbol, Quantity, Cost per share and purchase Date. Cost follows the cost-basis setting in the header.
+          Symbol, Quantity, Cost per share and purchase Date (YYYY-MM-DD), up to 500 holdings per file.
+          Cost follows the cost-basis setting in the header. The purchase date is the holding&apos;s own date,
+          else its earliest buy, else the date it was imported here (marked *).
           {isAggregate && ' A ticker held in several portfolios becomes one row: shares added up, cost per share weighted by cost, earliest purchase date.'}
         </p>
 
@@ -350,11 +353,18 @@ export default function Export() {
           <>
             <p style={{ color: 'var(--text-dim-2)', marginBottom: '0.6rem', fontSize: '0.9rem' }}>
               {saPreview.count} holding{saPreview.count === 1 ? '' : 's'} will be exported.
-              {saPreview.missing_cost > 0 && ` ${saPreview.missing_cost} ha${saPreview.missing_cost === 1 ? 's' : 've'} no recorded cost; Cost is left blank for ${saPreview.missing_cost === 1 ? 'it' : 'them'}.`}
+              {saPreview.estimated_dates > 0 && ` ${saPreview.estimated_dates} purchase date${saPreview.estimated_dates === 1 ? ' is' : 's are'} estimated from the import date (*).`}
             </p>
             {saOverLimit && (
+              <div className="alert alert-error">
+                {saPreview.count} holdings match these filters, and Seeking Alpha takes at most {saPreview.max_rows} per file.
+                Narrow the filters (for example one category at a time) and export in parts.
+              </div>
+            )}
+            {saExcluded.length > 0 && (
               <div className="alert alert-info">
-                Seeking Alpha takes at most {saPreview.max_rows} holdings per file. Narrow the filters or split the export.
+                Left out because Seeking Alpha needs every column:{' '}
+                {saExcluded.map(x => `${x.symbol} (${x.reason})`).join(', ')}.
               </div>
             )}
             {saRows.length > 0 && (
@@ -374,7 +384,9 @@ export default function Export() {
                         <td title={r.description || ''}>{r.symbol}</td>
                         <td style={{ textAlign: 'right' }}>{formatSeekingAlphaNumber(r.quantity, 6)}</td>
                         <td style={{ textAlign: 'right' }}>{formatSeekingAlphaNumber(r.cost_per_share, 4)}</td>
-                        <td>{r.date}</td>
+                        <td title={r.date_estimated ? 'Estimated: the date this holding was imported' : ''}>
+                          {r.date}{r.date_estimated ? ' *' : ''}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -387,7 +399,7 @@ export default function Export() {
         <button
           className="btn btn-primary"
           onClick={handleSeekingAlphaExport}
-          disabled={saLoading || !saPreview || saPreview.count === 0}
+          disabled={saLoading || !saPreview || saPreview.count === 0 || saOverLimit}
         >
           {saLoading ? <><span className="spinner" /> Exporting...</> : 'Export for Seeking Alpha'}
         </button>
