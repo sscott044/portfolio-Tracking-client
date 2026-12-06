@@ -381,7 +381,7 @@ export default function Export() {
             )}
             {saPreview.check_symbols?.length > 0 && (
               <div className="alert alert-info">
-                Check how Seeking Alpha spells these symbols before uploading (share classes and preferreds differ by broker):{' '}
+                Check how Seeking Alpha spells these symbols before uploading (preferreds and other punctuated symbols differ by broker):{' '}
                 {saPreview.check_symbols.join(', ')}.
               </div>
             )}
@@ -405,7 +405,14 @@ export default function Export() {
                   <tbody>
                     {saRows.map(r => (
                       <tr key={r.symbol}>
-                        <td title={r.description || ''}>{r.symbol}</td>
+                        <td title={r.description || ''}>
+                          {r.symbol}
+                          {r.stored_symbols?.length > 0 && (
+                            <span style={{ color: 'var(--text-dim-2)', fontSize: '0.8rem' }}>
+                              {` (stored as ${r.stored_symbols.join(', ')})`}
+                            </span>
+                          )}
+                        </td>
                         <td style={{ textAlign: 'right' }}>{formatSeekingAlphaNumber(r.quantity, 6)}</td>
                         <td style={{ textAlign: 'right' }} title={r.cost_partial ? 'Cost known for only some of these shares' : ''}>
                           {formatSeekingAlphaNumber(r.cost_per_share, 4)}{r.cost_partial ? ' \u2020' : ''}

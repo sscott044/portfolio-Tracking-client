@@ -172,19 +172,49 @@ class SeekingAlphaExportTest(unittest.TestCase):
         # The other account's import date is older but is not a purchase date.
         self.assertEqual(self._rows("aggregate_id=9")["BBB"][3], "2025-01-02")
 
-    def test_symbols_that_brokers_spell_differently_are_flagged(self):
+    def test_preferreds_and_punctuated_symbols_are_flagged_for_a_check(self):
         conn = self._get_connection()
         conn.executemany(
             "INSERT INTO all_account_info (ticker, profile_id, quantity, purchase_value, purchase_date) "
             "VALUES (?, 2, 1, 10, '2025-01-01')",
-            [("BRK-B",), ("CODIPRB",)],
+            [("CODIPRB",), ("ODD^X",)],
         )
         conn.commit()
         conn.close()
         preview = self._preview("profile_id=2")
-        self.assertEqual(sorted(preview["check_symbols"]), ["BRK-B", "CODIPRB"])
-        # The stored spelling is still what the file holds.
-        self.assertIn("BRK-B", self._rows("profile_id=2"))
+        self.assertEqual(sorted(preview["check_symbols"]), ["CODIPRB", "ODD^X"])
+        # Seeking Alpha's preferred spelling is not known, so the stored one stays.
+        rows = self._rows("profile_id=2")
+        self.assertIn("CODIPRB", rows)
+        types = {r["symbol"]: r["type"] for r in preview["rows"]}
+        self.assertEqual(types["CODIPRB"], "stock")
+
+    def test_share_classes_use_seeking_alphas_spelling_and_merge(self):
+        conn = self._get_connection()
+        conn.executemany(
+            "INSERT INTO all_account_info (ticker, profile_id, quantity, purchase_value, purchase_date) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [("BRKB", 2, 10, 4000, "2017-02-01"), ("BRK-B", 3, 30, 15000, "2020-05-05"),
+             ("BF/B", 2, 4, 200, "2024-01-01")],
+        )
+        # The holdings resolver files BRKB as NONE (Yahoo only knows BRK-B).
+        conn.execute("INSERT INTO fund_holdings_meta (fund_ticker, security_type) VALUES ('BRKB', 'NONE')")
+        conn.execute("INSERT INTO ticker_categories (ticker, category_id, profile_id) VALUES ('BRKB', 11, 2)")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self._rows("profile_id=2")["BRK.B"], ["BRK.B", "10", "400", "2017-02-01"])
+        self.assertIn("BF.B", self._rows("profile_id=2"))
+        # One row across accounts: 40 shares for 19,000, earliest date.
+        rows = self._rows("aggregate_id=9")
+        self.assertNotIn("BRKB", rows)
+        self.assertEqual(rows["BRK.B"], ["BRK.B", "40", "475", "2017-02-01"])
+        preview = {r["symbol"]: r for r in self._preview("aggregate_id=9")["rows"]}
+        self.assertEqual(preview["BRK.B"]["type"], "stock")
+        self.assertEqual(preview["BRK.B"]["stored_symbols"], ["BRK-B", "BRKB"])
+        self.assertFalse(preview["BRK.B"]["check_symbol"])
+        # Filed under Growth in one account, it still matches that category.
+        self.assertIn("BRK.B", self._rows("profile_id=2&category=11"))
+        self.assertIn("BRK.B", self._rows("profile_id=2&types=stock"))
 
     def test_more_than_500_holdings_is_refused_not_truncated(self):
         conn = self._get_connection()

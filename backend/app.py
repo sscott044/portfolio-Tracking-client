@@ -30448,6 +30448,25 @@ _SEEKING_ALPHA_QUOTE_TYPE_KEYS = {
 }
 
 
+_SEEKING_ALPHA_SHARE_CLASS_RE = re.compile(r"([A-Z]{1,5})[-./ ]([A-Z])")
+_SEEKING_ALPHA_PREFERRED_RE = re.compile(r"[A-Z]{1,5}-P[A-Z]")
+
+
+def _seeking_alpha_symbol(ticker):
+    """The symbol as Seeking Alpha spells it.
+
+    Share classes take a dot (seekingalpha.com/symbol/BRK.B): Fidelity's BRKB,
+    Schwab's BRK/B (stored as BRKB) and BRK-B / BRK B all become BRK.B, using
+    the same share-class map the app prices them by (market_symbols). A
+    renamed symbol takes its current name (NYCB -> FLG). Anything else,
+    preferreds included, keeps its stored spelling.
+    """
+    stored = str(ticker or "").strip().upper()
+    current = _accounting_symbol_for_ticker(stored)
+    match = _SEEKING_ALPHA_SHARE_CLASS_RE.fullmatch(_yahoo_symbol_for_ticker(stored))
+    return f"{match.group(1)}.{match.group(2)}" if match else current
+
+
 def _seeking_alpha_security_types(conn, holdings):
     """{TICKER: type key} for the given holding dicts.
 
@@ -30457,7 +30476,12 @@ def _seeking_alpha_security_types(conn, holdings):
     calendar uses. Nothing is fetched: a ticker with no stored type is
     "unknown" rather than a network call in the middle of a download.
     """
-    tickers = sorted({str(h.get("ticker") or "").strip().upper() for h in holdings if h.get("ticker")})
+    held = sorted({str(h.get("ticker") or "").strip().upper() for h in holdings if h.get("ticker")})
+    # The holdings resolver asks Yahoo for a symbol as stored, so a share
+    # class such as BRKB is filed as NONE; its Yahoo spelling (BRK-B) may be
+    # filed properly, so both are looked up.
+    spellings = {t: [t] + ([_yahoo_symbol_for_ticker(t)] if _yahoo_symbol_for_ticker(t) != t else []) for t in held}
+    tickers = sorted({spelling for names in spellings.values() for spelling in names})
     stored = {}
     if tickers:
         marks = ",".join("?" * len(tickers))
@@ -30478,7 +30502,12 @@ def _seeking_alpha_security_types(conn, holdings):
         ticker = str(holding.get("ticker") or "").strip().upper()
         if not ticker or ticker in types:
             continue
-        key = stored.get(ticker)
+        key = next((stored[name] for name in spellings.get(ticker, [ticker]) if name in stored), None)
+        if key is None:
+            yahoo = _yahoo_symbol_for_ticker(ticker)
+            if _SEEKING_ALPHA_SHARE_CLASS_RE.fullmatch(yahoo) or _SEEKING_ALPHA_PREFERRED_RE.fullmatch(yahoo):
+                # A share class or a preferred: shares of a company.
+                key = "stock"
         if key is None:
             key = _SEEKING_ALPHA_QUOTE_TYPE_KEYS.get(
                 str(holding.get("classification_type") or "").strip().upper()
@@ -30573,12 +30602,15 @@ def _combine_seeking_alpha_holdings(rows):
     """
     combined = {}
     for row in rows:
-        ticker = str(row.get("ticker") or "").strip().upper()
+        stored = str(row.get("ticker") or "").strip().upper()
         qty = _num_or_zero(row.get("quantity"))
-        if not ticker or qty <= 0:
+        if not stored or qty <= 0:
             continue
+        # Keyed by the exported symbol, so BRKB in one account and BRK-B in
+        # another are one BRK.B row rather than two rows of the same stock.
+        ticker = _seeking_alpha_symbol(stored)
         merged = combined.setdefault(ticker, {
-            "ticker": ticker, "quantity": 0.0, "cost": 0.0, "costed_quantity": 0.0,
+            "ticker": ticker, "stored_tickers": set(), "quantity": 0.0, "cost": 0.0, "costed_quantity": 0.0,
             "uncosted_quantity": 0.0, "date": "", "description": row.get("description"),
             "classification_type": row.get("classification_type"), "profile_ids": set(),
         })
@@ -30596,6 +30628,7 @@ def _combine_seeking_alpha_holdings(rows):
             if merged[key] in (None, "") and row.get(key) not in (None, ""):
                 merged[key] = row.get(key)
         merged["profile_ids"].add(row.get("profile_id"))
+        merged["stored_tickers"].add(stored)
     for merged in combined.values():
         costed = merged.pop("costed_quantity")
         uncosted = merged.pop("uncosted_quantity")
@@ -30676,12 +30709,16 @@ def _seeking_alpha_export_data():
         categories, cats_by_ticker, sub_tickers = _seeking_alpha_category_filter(conn, is_agg, profile_ids)
         sub_ids = _parse_id_list(request.args.get("subcategory", ""))
         sub_keep = sub_tickers(sub_ids) if sub_ids else None
-        types_by_ticker = _seeking_alpha_security_types(conn, rows)
+        types_by_ticker = _seeking_alpha_security_types(conn, holdings)
     finally:
         conn.close()
 
     for row in rows:
-        row["type"] = types_by_ticker.get(row["ticker"], "unknown")
+        known = [types_by_ticker.get(t, "unknown") for t in sorted(row["stored_tickers"])]
+        row["type"] = next((k for k in known if k != "unknown"), "unknown")
+
+    def categories_of(row):
+        return set().union(*(cats_by_ticker.get(t, set()) for t in row["stored_tickers"]))
 
     cat_param = [p.strip().lower() for p in request.args.get("category", "").split(",") if p.strip()]
     cat_ids = set(_parse_id_list(",".join(cat_param)))
@@ -30689,11 +30726,11 @@ def _seeking_alpha_export_data():
     if cat_param:
         rows = [
             r for r in rows
-            if (cats_by_ticker.get(r["ticker"], set()) & cat_ids)
-            or (want_uncategorized and not cats_by_ticker.get(r["ticker"]))
+            if (categories_of(r) & cat_ids)
+            or (want_uncategorized and not categories_of(r))
         ]
     if sub_keep is not None:
-        rows = [r for r in rows if r["ticker"] in sub_keep]
+        rows = [r for r in rows if r["stored_tickers"] & sub_keep]
 
     exportable, excluded = [], []
     for r in rows:
@@ -30734,15 +30771,19 @@ def _seeking_alpha_export_data():
     }
 
 
-# Broker files spell some symbols in ways a quote site may not: punctuation
-# for share classes (BRK-B, BRK/B, BRK.B) and preferreds with the
-# punctuation stripped (CODI^B becomes CODIPRB, see diversification.py).
-# The export keeps the stored spelling and the preview asks for a check.
+# Share classes are respelled for Seeking Alpha (_seeking_alpha_symbol), but
+# its spelling for preferreds is not known here, and brokers strip their
+# punctuation (CODI^B becomes CODIPRB, see diversification.py). Those, and
+# any other punctuated symbol, keep the stored spelling and the preview asks
+# for a check.
 _SEEKING_ALPHA_CHECK_SYMBOL_RE = re.compile(r"[^A-Z0-9]|^[A-Z]{2,5}PR[A-Z]$")
 
 
 def _seeking_alpha_symbol_needs_check(symbol):
-    return bool(_SEEKING_ALPHA_CHECK_SYMBOL_RE.search(str(symbol or "").strip().upper()))
+    symbol = str(symbol or "").strip().upper()
+    if re.fullmatch(r"[A-Z]{1,5}\.[A-Z]", symbol):
+        return False  # a share class already in Seeking Alpha's spelling
+    return bool(_SEEKING_ALPHA_CHECK_SYMBOL_RE.search(symbol))
 
 
 def _format_seeking_alpha_number(value, places):
@@ -30771,6 +30812,7 @@ def export_seeking_alpha_preview():
             "quantity": r["quantity"], "cost_per_share": r["cost_per_share"], "date": r["date"],
             "cost_partial": r["cost_partial"],
             "check_symbol": _seeking_alpha_symbol_needs_check(r["ticker"]),
+            "stored_symbols": sorted(t for t in r["stored_tickers"] if t != r["ticker"]),
             "accounts": len(r["profile_ids"]),
         }
         for r in data["rows"]
