@@ -1606,6 +1606,19 @@ def _fetch_yahoo_holdings(ticker, limit=None):
 # tickers fit it too (JEPI, SPE, AAPL, VQNPX), so Yahoo is asked first.
 _PREFERRED_BROKER_SPELLING = re.compile(r"^[A-Z]{1,6}(?:PR|P)[A-Z]$")
 
+# Where a single security's stored type came from (fund_holdings_meta.source
+# on a status 'self' row). "quote_type": Yahoo answered for one of its
+# spellings, so it is settled. "classified": the preferred-spelling guess, or a
+# row written before the source was told apart; those are checked again.
+_SELF_SOURCE_CONFIRMED = "quote_type"
+_SELF_SOURCE_UNSURE = "classified"
+
+
+class _GuessedType(str):
+    """A type _security_type guessed from the symbol rather than got from
+    Yahoo. Compares and stores like the plain string."""
+    guessed = True
+
 
 def _security_type(ticker):
     """Best-effort asset classification, used to tell stocks from funds."""
@@ -1640,7 +1653,7 @@ def _security_type(ticker):
     # Yahoo knows neither spelling. A broker's preferred-share spelling is
     # still a normal security rather than a 100% undefined "fund".
     if _PREFERRED_BROKER_SPELLING.match(sym):
-        return "EQUITY"
+        return _GuessedType("EQUITY")
     # Yahoo's own "NONE" still marks a single security (resolve_fund files it
     # as its own constituent), unlike no answer at all.
     return "NONE" if answered_none else ""
@@ -2269,6 +2282,7 @@ def _manual_rows(conn, ticker):
 
 
 def _store_rows(conn, ticker, rows, source, coverage, sec_type, as_of=None):
+    sec_type = None if sec_type is None else str(sec_type)  # a _GuessedType is stored as plain text
     cur = conn.cursor()
     cur.execute("DELETE FROM fund_holdings WHERE fund_ticker=? AND source!='manual'", (ticker,))
     stamp = _now()
@@ -2327,22 +2341,52 @@ def resolve_fund(ticker, conn, force=False):
         coverage = float(prior[2] or 0)
         age = _age_days(prior[3])
         fresh = age is not None and age < STALE_AFTER_DAYS
-        # A single security is classified once, but two kinds of answer are
+        # A single security is classified once, but an unsure answer is
         # checked again once stale: no type at all (Yahoo did not know the
         # stored spelling, as with BRKB before the priced spelling was asked),
-        # and a type the preferred-share shortcut gave without asking Yahoo,
-        # which filed funds such as JEPI as stocks.
+        # or a type the preferred-spelling guess gave, which filed funds such
+        # as JEPI as stocks. Once Yahoo has answered, the row is marked
+        # confirmed and is not asked again.
         unsure_self = (
             prior[0] == "self" and not fresh
+            and prior[1] != _SELF_SOURCE_CONFIRMED
             and (str(prior[4] or "").strip().upper() in {"", "NONE"}
-                 or (prior[1] == "classified" and _PREFERRED_BROKER_SPELLING.match(sym)))
+                 or _PREFERRED_BROKER_SPELLING.match(sym))
         )
         if ((prior[0] in {"self", "cash"} and not unsure_self)
                 or (prior[0] == "resolved" and coverage >= 99.0 and fresh)):
             return {"ticker": sym, "status": prior[0], "source": prior[1],
                     "coverage_pct": prior[2], "cached": True}
+        if unsure_self:
+            # Only the type is in question. A security that is still single
+            # is filed again without the holdings lookups a fund gets.
+            sec_type = _security_type(sym)
+            if not sec_type:
+                # No answer (throttled, or Yahoo knows neither spelling):
+                # keep it a single security with its old type, still unsure,
+                # and ask again once this answer is stale too.
+                sec_type = _GuessedType(str(prior[4] or "").strip().upper() or "NONE")
+            if sec_type in {"EQUITY", "NONE"}:
+                return _store_single_security(conn, sym, sec_type, rechecked=True)
+            return _resolve_typed(conn, sym, sec_type, prior)
 
-    sec_type = _security_type(sym)
+    return _resolve_typed(conn, sym, _security_type(sym), prior)
+
+
+def _store_single_security(conn, sym, sec_type, rechecked=False):
+    """File a stock (or Yahoo's NONE) as its own constituent."""
+    source = _SELF_SOURCE_UNSURE if getattr(sec_type, "guessed", False) else _SELF_SOURCE_CONFIRMED
+    _store_rows(conn, sym, [], source, 100.0, sec_type)
+    conn.execute("UPDATE fund_holdings_meta SET status='self' WHERE fund_ticker=?", (sym,))
+    conn.commit()
+    result = {"ticker": sym, "status": "self", "source": source, "coverage_pct": 100.0}
+    if rechecked:
+        result["rechecked"] = True
+    return result
+
+
+def _resolve_typed(conn, sym, sec_type, prior):
+    """Resolve a fund's holdings once its security type is known."""
 
     if sec_type == "MONEYMARKET":
         _store_rows(conn, sym, [], "classified", None, sec_type)
@@ -2404,10 +2448,7 @@ def resolve_fund(ticker, conn, force=False):
     if not rows:
         # A plain stock is its own constituent -- not a gap.
         if sec_type in {"EQUITY", "NONE"}:
-            _store_rows(conn, sym, [], "classified", 100.0, sec_type)
-            conn.execute("UPDATE fund_holdings_meta SET status='self' WHERE fund_ticker=?", (sym,))
-            conn.commit()
-            return {"ticker": sym, "status": "self", "source": "classified", "coverage_pct": 100.0}
+            return _store_single_security(conn, sym, sec_type)
         _store_rows(conn, sym, [], None, None, sec_type)
         return {"ticker": sym, "status": "unresolved", "source": None, "coverage_pct": 0.0}
 

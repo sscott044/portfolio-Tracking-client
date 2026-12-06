@@ -115,7 +115,9 @@ class SingleSecurityRecheckTest(unittest.TestCase):
 
         def security_type(ticker):
             self.classified.append(ticker)
-            return {"BRKB": "EQUITY", "JEPI": "EQUITY", "MSFT": "EQUITY"}.get(ticker, "")
+            answer = {"BRKB": "EQUITY", "JEPI": "ETF", "AAPL": "EQUITY", "MSFT": "EQUITY",
+                      "OLDCO": "NONE", "CODIPRB": dv._GuessedType("EQUITY")}.get(ticker, "")
+            return answer
 
         dv._security_type = security_type
         dv._fetch_from_issuer = lambda _conn, _ticker: ([], None)
@@ -128,18 +130,35 @@ class SingleSecurityRecheckTest(unittest.TestCase):
         for name, value in self._saved.items():
             setattr(dv, name, value)
 
-    def _self_row(self, ticker, security_type, days_old):
+    def _self_row(self, ticker, security_type, days_old, source="classified"):
         stamp = (datetime.datetime.now() - datetime.timedelta(days=days_old)).strftime("%Y-%m-%d %H:%M:%S")
         self.conn.execute(
             "INSERT INTO fund_holdings_meta (fund_ticker, status, source, coverage_pct, security_type, "
-            "fetched_at, updated_at) VALUES (?, 'self', 'classified', 100.0, ?, ?, ?)",
-            (ticker, security_type, stamp, stamp),
+            "fetched_at, updated_at) VALUES (?, 'self', ?, 100.0, ?, ?, ?)",
+            (ticker, source, security_type, stamp, stamp),
         )
         self.conn.commit()
 
+    def _age(self, ticker, days_old):
+        stamp = (datetime.datetime.now() - datetime.timedelta(days=days_old)).strftime("%Y-%m-%d %H:%M:%S")
+        self.conn.execute("UPDATE fund_holdings_meta SET fetched_at=?, updated_at=? WHERE fund_ticker=?",
+                          (stamp, stamp, ticker))
+        self.conn.commit()
+
+    def _stored(self, ticker):
+        return tuple(self.conn.execute(
+            "SELECT status, source, security_type FROM fund_holdings_meta WHERE fund_ticker=?",
+            (ticker,)).fetchone())
+
     def _stored_type(self, ticker):
-        return self.conn.execute(
-            "SELECT security_type FROM fund_holdings_meta WHERE fund_ticker=?", (ticker,)).fetchone()[0]
+        return self._stored(ticker)[2]
+
+    def _no_holdings_lookups(self):
+        def fail(*_args):
+            raise AssertionError("a single security's re-check fetched holdings")
+        for name in ("_fetch_from_issuer", "_fetch_via_app", "_fetch_yahoo_holdings",
+                     "_fetch_sec_series_nport_holdings", "_fetch_sec_nport_holdings"):
+            setattr(dv, name, fail)
 
     def test_a_stale_single_security_with_no_type_is_classified_again(self):
         self._self_row("BRKB", "NONE", days_old=30)
@@ -156,11 +175,55 @@ class SingleSecurityRecheckTest(unittest.TestCase):
         self._self_row("JEPI", "EQUITY", days_old=30)
         self.assertNotIn("cached", dv.resolve_fund("JEPI", self.conn))
         self.assertEqual(self.classified, ["JEPI"])
+        self.assertEqual(self._stored_type("JEPI"), "ETF")
 
     def test_an_ordinary_stock_stays_cached(self):
         self._self_row("MSFT", "EQUITY", days_old=30)
         self.assertTrue(dv.resolve_fund("MSFT", self.conn).get("cached"))
         self.assertEqual(self.classified, [])
+
+    def test_a_stock_yahoo_confirmed_is_not_checked_again(self):
+        # AAPL fits the preferred spelling. Once Yahoo has said EQUITY, later
+        # stale passes keep it cached instead of asking every week.
+        self._self_row("AAPL", "EQUITY", days_old=30)
+        self._no_holdings_lookups()
+        self.assertTrue(dv.resolve_fund("AAPL", self.conn).get("rechecked"))
+        self.assertEqual(self._stored("AAPL"), ("self", "quote_type", "EQUITY"))
+        self._age("AAPL", 30)
+        self.assertTrue(dv.resolve_fund("AAPL", self.conn).get("cached"))
+        self.assertEqual(self.classified, ["AAPL"])
+
+    def test_yahoos_none_is_settled_after_one_check(self):
+        self._self_row("OLDCO", "NONE", days_old=30)
+        self._no_holdings_lookups()
+        dv.resolve_fund("OLDCO", self.conn)
+        self.assertEqual(self._stored("OLDCO"), ("self", "quote_type", "NONE"))
+        self._age("OLDCO", 30)
+        self.assertTrue(dv.resolve_fund("OLDCO", self.conn).get("cached"))
+        self.assertEqual(self.classified, ["OLDCO"])
+
+    def test_a_guess_stays_unsure_and_is_checked_again_later(self):
+        self._self_row("CODIPRB", "EQUITY", days_old=30)
+        self._no_holdings_lookups()
+        dv.resolve_fund("CODIPRB", self.conn)
+        self.assertEqual(self._stored("CODIPRB"), ("self", "classified", "EQUITY"))
+        self.assertTrue(dv.resolve_fund("CODIPRB", self.conn).get("cached"))
+        self._age("CODIPRB", 30)
+        dv.resolve_fund("CODIPRB", self.conn)
+        self.assertEqual(self.classified, ["CODIPRB", "CODIPRB"])
+
+    def test_no_answer_keeps_a_single_security_single(self):
+        # Throttled: no type for either spelling. The row must not drop to
+        # "no holdings data"; it keeps its type and stays unsure.
+        self._self_row("ZZZPX", "NONE", days_old=30)
+        self._no_holdings_lookups()
+        result = dv.resolve_fund("ZZZPX", self.conn)
+        self.assertEqual(result["status"], "self")
+        self.assertEqual(self._stored("ZZZPX"), ("self", "classified", "NONE"))
+
+    def test_a_new_stock_is_stored_confirmed(self):
+        self.assertEqual(dv.resolve_fund("MSFT", self.conn)["source"], "quote_type")
+        self.assertEqual(self._stored("MSFT"), ("self", "quote_type", "EQUITY"))
 
 
 class LookThroughAggregationTest(unittest.TestCase):
