@@ -30467,13 +30467,26 @@ def _seeking_alpha_symbol(ticker):
     return f"{match.group(1)}.{match.group(2)}" if match else current
 
 
+def _seeking_alpha_fund_kind(ticker, source):
+    """The likely kind of a fund whose stored type is wrong: CEF Connect only
+    covers closed-end funds, and a five-letter symbol ending in X is the
+    NASDAQ form for a mutual fund; anything else with holdings is an ETF."""
+    if str(source or "").strip().lower() == "cefconnect":
+        return "cef"
+    if re.fullmatch(r"[A-Z]{4}X", str(ticker or "")):
+        return "mutual_fund"
+    return "etf"
+
+
 def _seeking_alpha_security_types(conn, holdings):
     """{TICKER: type key} for the given holding dicts.
 
     The stored quote type wins (fund_holdings_meta first, it covers every
-    resolved holding; then security_sector_profile), then the holding's own
-    classification_type, then the money-market name/ticker test the dividend
-    calendar uses. Nothing is fetched: a ticker with no stored type is
+    resolved holding; then security_sector_profile), except that a stored
+    EQUITY on a ticker with resolved holdings is read as a fund; then the
+    holding's own classification_type, then the money-market name/ticker
+    test the dividend calendar uses. Nothing is fetched: a ticker with no
+    stored type is
     "unknown" rather than a network call in the middle of a download.
     """
     held = sorted({str(h.get("ticker") or "").strip().upper() for h in holdings if h.get("ticker")})
@@ -30483,11 +30496,17 @@ def _seeking_alpha_security_types(conn, holdings):
     spellings = {t: [t] + ([_yahoo_symbol_for_ticker(t)] if _yahoo_symbol_for_ticker(t) != t else []) for t in held}
     tickers = sorted({spelling for names in spellings.values() for spelling in names})
     stored = {}
+    # A ticker the resolver found holdings for is a fund, whatever type is
+    # stored with it: until the preferred-spelling guess was moved behind the
+    # Yahoo lookup, funds such as VQNPX, SPE and COPX were filed as EQUITY.
+    held_as_fund = {}
     if tickers:
         marks = ",".join("?" * len(tickers))
         for sql in (
-            f"SELECT UPPER(fund_ticker) AS t, security_type AS qt FROM fund_holdings_meta WHERE UPPER(fund_ticker) IN ({marks})",
-            f"SELECT UPPER(ticker) AS t, quote_type AS qt FROM security_sector_profile WHERE UPPER(ticker) IN ({marks})",
+            f"SELECT UPPER(fund_ticker) AS t, security_type AS qt, status, source "
+            f"FROM fund_holdings_meta WHERE UPPER(fund_ticker) IN ({marks})",
+            f"SELECT UPPER(ticker) AS t, quote_type AS qt, NULL AS status, NULL AS source "
+            f"FROM security_sector_profile WHERE UPPER(ticker) IN ({marks})",
         ):
             try:
                 rows = conn.execute(sql, tickers).fetchall()
@@ -30495,6 +30514,9 @@ def _seeking_alpha_security_types(conn, holdings):
                 continue
             for row in rows:
                 key = _SEEKING_ALPHA_QUOTE_TYPE_KEYS.get(str(row["qt"] or "").strip().upper())
+                if key == "stock" and str(row["status"] or "").strip().lower() == "resolved":
+                    held_as_fund.setdefault(row["t"], _seeking_alpha_fund_kind(row["t"], row["source"]))
+                    continue
                 if key and row["t"] not in stored:
                     stored[row["t"]] = key
     types = {}
@@ -30502,7 +30524,10 @@ def _seeking_alpha_security_types(conn, holdings):
         ticker = str(holding.get("ticker") or "").strip().upper()
         if not ticker or ticker in types:
             continue
-        key = next((stored[name] for name in spellings.get(ticker, [ticker]) if name in stored), None)
+        names = spellings.get(ticker, [ticker])
+        key = next((stored[name] for name in names if name in stored), None)
+        if key is None:
+            key = next((held_as_fund[name] for name in names if name in held_as_fund), None)
         if key is None:
             yahoo = _yahoo_symbol_for_ticker(ticker)
             if _SEEKING_ALPHA_SHARE_CLASS_RE.fullmatch(yahoo) or _SEEKING_ALPHA_PREFERRED_RE.fullmatch(yahoo):
@@ -30523,9 +30548,12 @@ def _seeking_alpha_date(value):
     text = str(value or "").strip()
     if not text:
         return ""
+    # Only the date part: a time after it ("1/5/2024 10:30", ISO "...T...")
+    # is dropped, and unpadded US dates are shorter than ten characters.
+    text = text.replace("T", " ").split()[0]
     for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d", "%m-%d-%Y"):
         try:
-            return datetime.datetime.strptime(text[:10], fmt).date().isoformat()
+            return datetime.datetime.strptime(text, fmt).date().isoformat()
         except ValueError:
             continue
     return ""
@@ -30787,9 +30815,16 @@ def _seeking_alpha_symbol_needs_check(symbol):
 
 
 def _format_seeking_alpha_number(value, places):
+    """Plain decimal text, trailing zeros dropped. A positive amount too small
+    for `places` decimals (a near-zero spin-off basis, a sliver of a share)
+    gets more decimals, up to 10, rather than being written as 0."""
     if value is None:
         return ""
-    text = f"{round(float(value), places):.{places}f}".rstrip("0").rstrip(".")
+    value = float(value)
+    for digits in range(places, 11):
+        text = f"{round(value, digits):.{digits}f}".rstrip("0").rstrip(".")
+        if text not in ("", "0", "-0") or value <= 0:
+            break
     return text if text not in ("", "-0") else "0"
 
 

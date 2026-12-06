@@ -53,6 +53,8 @@ test('numbers format with blank for a missing cost', () => {
   assert.equal(formatSeekingAlphaNumber(12.5, 6), '12.5')
   assert.equal(formatSeekingAlphaNumber(51.123456, 4), '51.1235')
   assert.equal(formatSeekingAlphaNumber(null, 4), '')
+  assert.equal(formatSeekingAlphaNumber(0.00002, 4), '0.00002')
+  assert.equal(formatSeekingAlphaNumber(0, 4), '0')
 })
 
 test('type options fall back to readable labels without counts', () => {

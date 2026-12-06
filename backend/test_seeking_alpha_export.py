@@ -295,6 +295,46 @@ class SeekingAlphaExportTest(unittest.TestCase):
         )
         self.assertEqual(set(self._rows("profile_id=2&category=11&exclude_mutual_funds=1")), {"BBB"})
 
+    def test_uncategorized_alone_and_alongside_a_category(self):
+        # ABCXX has no category in account 3; AAA and CCC are in Income (20).
+        self.assertEqual(set(self._rows("profile_id=3&category=uncategorized")), {"ABCXX"})
+        self.assertEqual(set(self._rows("profile_id=3&category=20,uncategorized")), {"AAA", "CCC", "ABCXX"})
+        self.assertEqual(set(self._rows("aggregate_id=9&category=uncategorized")), {"ABCXX"})
+
+    def test_a_fund_the_resolver_filed_as_equity_is_not_a_stock(self):
+        # The old preferred-spelling guess stored these funds as EQUITY even
+        # though their holdings were resolved.
+        conn = self._get_connection()
+        for ticker, source in (("VQNPX", "sec_nport"), ("SPE", "cefconnect"), ("COPX", "sec_nport")):
+            conn.execute(
+                "INSERT INTO all_account_info (ticker, profile_id, description, quantity, purchase_value, "
+                "purchase_date) VALUES (?, 2, ?, 10, 100, '2024-01-02')", (ticker, f"{ticker} fund"))
+            conn.execute(
+                "INSERT INTO fund_holdings_meta (fund_ticker, status, source, security_type) "
+                "VALUES (?, 'resolved', ?, 'EQUITY')", (ticker, source))
+        conn.commit()
+        conn.close()
+        types = {r["symbol"]: r["type"] for r in self._preview("profile_id=2")["rows"]}
+        self.assertEqual((types["VQNPX"], types["SPE"], types["COPX"]), ("mutual_fund", "cef", "etf"))
+        self.assertEqual(types["BBB"], "stock")
+        self.assertNotIn("VQNPX", self._rows("profile_id=2&exclude_mutual_funds=1"))
+
+    def test_a_date_with_a_time_after_it_is_read(self):
+        conn = self._get_connection()
+        conn.execute("UPDATE all_account_info SET purchase_date = '3/7/2023 09:15' WHERE ticker = 'BBB'")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self._rows("profile_id=2")["BBB"][3], "2023-03-07")
+
+    def test_a_tiny_cost_per_share_is_not_written_as_zero(self):
+        conn = self._get_connection()
+        conn.execute("UPDATE all_account_info SET quantity = 10000, purchase_value = 0.2 WHERE ticker = 'BBB'")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self._rows("profile_id=2")["BBB"][2], "0.00002")
+        self.assertEqual(app_module._format_seeking_alpha_number(0, 4), "0")
+        self.assertEqual(app_module._format_seeking_alpha_number(51.123456, 4), "51.1235")
+
     def test_subcategory_filter_on_one_account(self):
         self.assertEqual(set(self._rows("profile_id=3&subcategory=201")), {"CCC"})
 

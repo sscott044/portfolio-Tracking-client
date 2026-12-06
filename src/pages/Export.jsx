@@ -22,8 +22,14 @@ export default function Export() {
   const [watchlistCount, setWatchlistCount] = useState(0)
   const [error, setError] = useState(null)
   const [success, setSuccess] = useState(null)
-  const [saCategory, setSaCategory] = useState('')
-  const [saSubcategory, setSaSubcategory] = useState('')
+  // Categories belong to the selected account (or are combined for an
+  // aggregate), so a pick is kept with the selection it was made on and
+  // reads as "all" anywhere else. Deriving it, rather than clearing it in an
+  // effect, keeps the old account's category out of the first preview
+  // request after a switch.
+  const [saPick, setSaPick] = useState({ selection: null, category: '', subcategory: '' })
+  const saCategory = saPick.selection === selection ? saPick.category : ''
+  const saSubcategory = saPick.selection === selection ? saPick.subcategory : ''
   const [saTypes, setSaTypes] = useState(SEEKING_ALPHA_TYPE_KEYS)
   const [saPreview, setSaPreview] = useState(null)
   const [saPreviewFor, setSaPreviewFor] = useState(null)
@@ -48,13 +54,6 @@ export default function Export() {
       .then(d => setWatchlistCount((d.rows || []).length))
       .catch(() => setWatchlistCount(0))
   }, [pf, selection])
-
-  // Categories belong to the selected account (or are combined for an
-  // aggregate), so a filter chosen on another selection no longer applies.
-  useEffect(() => {
-    setSaCategory('')
-    setSaSubcategory('')
-  }, [selection])
 
   useEffect(() => {
     let cancelled = false
@@ -321,7 +320,7 @@ export default function Export() {
             Category
             <select
               value={saCategory}
-              onChange={e => { setSaCategory(e.target.value); setSaSubcategory('') }}
+              onChange={e => setSaPick({ selection, category: e.target.value, subcategory: '' })}
             >
               <option value="">All categories</option>
               {saCategories.map(c => (
@@ -333,7 +332,10 @@ export default function Export() {
           {saSubChoices.length > 0 && (
             <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.85rem' }}>
               Sub-category
-              <select value={saSubcategory} onChange={e => setSaSubcategory(e.target.value)}>
+              <select
+                value={saSubcategory}
+                onChange={e => setSaPick({ selection, category: saCategory, subcategory: e.target.value })}
+              >
                 <option value="">All sub-categories</option>
                 {saSubChoices.map(s => (
                   <option key={s.id} value={String(s.id)}>{s.label}</option>

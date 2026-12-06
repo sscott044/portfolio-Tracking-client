@@ -51,7 +51,12 @@ export function subcategoryChoices(categories, categoryId) {
 
 // Shares and cost per share as the preview shows them; null cost reads as
 // blank, which is what the CSV holds for a holding with no recorded cost.
+// Like the CSV, a positive amount too small for `places` decimals gets more,
+// up to 10, instead of reading as 0.
 export function formatSeekingAlphaNumber(value, places) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return ''
-  return Number(value).toLocaleString('en-US', { maximumFractionDigits: places })
+  const number = Number(value)
+  let digits = places
+  while (number > 0 && digits < 10 && Number(number.toFixed(digits)) === 0) digits += 1
+  return number.toLocaleString('en-US', { maximumFractionDigits: digits })
 }
