@@ -40,6 +40,7 @@ from flask import jsonify, request
 from config import get_connection
 import yahoo_gateway
 import market_data_provider as market_data
+from market_symbols import yahoo_symbol_for_ticker
 
 HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 HTTP_TIMEOUT = 25
@@ -1600,14 +1601,15 @@ def _fetch_yahoo_holdings(ticker, limit=None):
     return rows
 
 
+# Broker spellings of a preferred share with the punctuation removed
+# (CODI-PRB / CODI^B -> CODIPRB). Only a last resort: real fund and stock
+# tickers fit it too (JEPI, SPE, AAPL, VQNPX), so Yahoo is asked first.
+_PREFERRED_BROKER_SPELLING = re.compile(r"^[A-Z]{1,6}(?:PR|P)[A-Z]$")
+
+
 def _security_type(ticker):
     """Best-effort asset classification, used to tell stocks from funds."""
     sym = ticker.strip().upper()
-    # Broker imports commonly remove the punctuation from preferred-share
-    # symbols (CODI-PRB / CODI^B -> CODIPRB). Yahoo cannot look that spelling
-    # up and previously left a normal security as a 100% undefined "fund".
-    if re.match(r"^[A-Z]{1,6}(?:PR|P)[A-Z]$", sym):
-        return "EQUITY"
     _app = _app_module("_cef_row_map")
     if _app is not None:
         try:
@@ -1615,15 +1617,33 @@ def _security_type(ticker):
                 return "CEF"
         except Exception:
             pass
-    def _load():
-        return market_data.ticker(sym).info or {}
 
-    # A quote type is a fixed property of the listing, so the stored answer
-    # stays correct; without the fallback a throttled sweep reclassifies every
-    # fund as unknown.
-    info, _meta = yahoo_gateway.fetch("quote_type_info", sym, _load)
-    qt = ((info or {}).get("quoteType") or "").upper()
-    return qt or ""
+    # Brokers store some symbols in a spelling Yahoo does not list: Fidelity's
+    # BRKB is BRK-B there, CODIPRB is CODI-PB. The spelling the app prices by
+    # is asked first, then the stored one, since the share-class and preferred
+    # patterns also fit some ordinary tickers that Yahoo lists as written.
+    answered_none = False
+    for symbol in dict.fromkeys([yahoo_symbol_for_ticker(sym) or sym, sym]):
+        def _load(symbol=symbol):
+            return market_data.ticker(symbol).info or {}
+
+        # A quote type is a fixed property of the listing, so the stored
+        # answer stays correct; without the fallback a throttled sweep
+        # reclassifies every fund as unknown.
+        info, _meta = yahoo_gateway.fetch("quote_type_info", symbol, _load)
+        qt = ((info or {}).get("quoteType") or "").upper()
+        if qt == "NONE":
+            answered_none = True
+        elif qt:
+            return qt
+
+    # Yahoo knows neither spelling. A broker's preferred-share spelling is
+    # still a normal security rather than a 100% undefined "fund".
+    if _PREFERRED_BROKER_SPELLING.match(sym):
+        return "EQUITY"
+    # Yahoo's own "NONE" still marks a single security (resolve_fund files it
+    # as its own constituent), unlike no answer at all.
+    return "NONE" if answered_none else ""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2292,7 +2312,7 @@ def resolve_fund(ticker, conn, force=False):
         return {"ticker": sym, "status": "manual", "source": "manual", "coverage_pct": round(cov, 2)}
 
     prior = conn.execute(
-        "SELECT status, source, coverage_pct, COALESCE(fetched_at, updated_at) "
+        "SELECT status, source, coverage_pct, COALESCE(fetched_at, updated_at), security_type "
         "FROM fund_holdings_meta WHERE fund_ticker=?",
         (sym,),
     ).fetchone()
@@ -2307,7 +2327,17 @@ def resolve_fund(ticker, conn, force=False):
         coverage = float(prior[2] or 0)
         age = _age_days(prior[3])
         fresh = age is not None and age < STALE_AFTER_DAYS
-        if (prior[0] in {"self", "cash"}
+        # A single security is classified once, but two kinds of answer are
+        # checked again once stale: no type at all (Yahoo did not know the
+        # stored spelling, as with BRKB before the priced spelling was asked),
+        # and a type the preferred-share shortcut gave without asking Yahoo,
+        # which filed funds such as JEPI as stocks.
+        unsure_self = (
+            prior[0] == "self" and not fresh
+            and (str(prior[4] or "").strip().upper() in {"", "NONE"}
+                 or (prior[1] == "classified" and _PREFERRED_BROKER_SPELLING.match(sym)))
+        )
+        if ((prior[0] in {"self", "cash"} and not unsure_self)
                 or (prior[0] == "resolved" and coverage >= 99.0 and fresh)):
             return {"ticker": sym, "status": prior[0], "source": prior[1],
                     "coverage_pct": prior[2], "cached": True}

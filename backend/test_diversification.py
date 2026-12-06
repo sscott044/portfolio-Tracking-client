@@ -46,6 +46,123 @@ def _by_key(result, key):
     return None
 
 
+class _yahoo_quote_types:
+    """Answer _security_type's Yahoo lookups from a dict, recording what was asked."""
+
+    def __init__(self, quote_types, cef_map=None):
+        self.quote_types, self.cef_map, self.asked = quote_types, cef_map or {}, []
+
+    def __enter__(self):
+        self._saved = (dv.yahoo_gateway.fetch, dv._app_module)
+
+        def fetch(kind, symbol, producer, **kwargs):
+            self.asked.append(symbol)
+            qt = self.quote_types.get(symbol)
+            return ({"quoteType": qt} if qt else {}), {}
+
+        dv.yahoo_gateway.fetch = fetch
+        dv._app_module = lambda attr: SimpleNamespace(_cef_row_map=lambda: self.cef_map)
+        return self.asked
+
+    def __exit__(self, *exc):
+        dv.yahoo_gateway.fetch, dv._app_module = self._saved
+        return False
+
+
+class SecurityTypeSpellingTest(unittest.TestCase):
+    def test_share_class_is_asked_under_the_spelling_the_app_prices_by(self):
+        # Fidelity stores Berkshire class B as BRKB; Yahoo lists BRK-B.
+        with _yahoo_quote_types({"BRK-B": "EQUITY"}) as asked:
+            self.assertEqual(dv._security_type("BRKB"), "EQUITY")
+        self.assertEqual(asked, ["BRK-B"])
+
+    def test_broker_preferred_spelling_is_asked_as_yahoo_lists_it(self):
+        with _yahoo_quote_types({"CODI-PB": "EQUITY"}) as asked:
+            self.assertEqual(dv._security_type("CODIPRB"), "EQUITY")
+        self.assertEqual(asked, ["CODI-PB"])
+
+    def test_fund_tickers_that_fit_the_preferred_pattern_keep_their_type(self):
+        # JEPI ends in P plus a letter, like a broker's preferred spelling.
+        with _yahoo_quote_types({"JEPI": "ETF", "VQNPX": "MUTUALFUND"}):
+            self.assertEqual(dv._security_type("JEPI"), "ETF")
+            self.assertEqual(dv._security_type("VQNPX"), "MUTUALFUND")
+
+    def test_closed_end_fund_list_comes_before_the_preferred_pattern(self):
+        with _yahoo_quote_types({}, cef_map={"SPE": {}}) as asked:
+            self.assertEqual(dv._security_type("SPE"), "CEF")
+        self.assertEqual(asked, [])
+
+    def test_stored_spelling_is_tried_when_the_priced_one_is_unknown(self):
+        # The preferred mapping turns SPRX into S-PX, which Yahoo does not list.
+        with _yahoo_quote_types({"SPRX": "ETF"}) as asked:
+            self.assertEqual(dv._security_type("SPRX"), "ETF")
+        self.assertEqual(asked, ["S-PX", "SPRX"])
+
+    def test_yahoos_none_answer_is_kept_when_nothing_better_comes_back(self):
+        with _yahoo_quote_types({"OLDCO": "NONE"}):
+            self.assertEqual(dv._security_type("OLDCO"), "NONE")
+        with _yahoo_quote_types({}):
+            self.assertEqual(dv._security_type("NOBODY"), "")
+
+
+class SingleSecurityRecheckTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = _memory_db()
+        self._saved = {name: getattr(dv, name) for name in (
+            "_security_type", "_fetch_from_issuer", "_fetch_via_app",
+            "_fetch_yahoo_holdings", "_fetch_sec_series_nport_holdings", "_fetch_sec_nport_holdings")}
+        self.classified = []
+
+        def security_type(ticker):
+            self.classified.append(ticker)
+            return {"BRKB": "EQUITY", "JEPI": "EQUITY", "MSFT": "EQUITY"}.get(ticker, "")
+
+        dv._security_type = security_type
+        dv._fetch_from_issuer = lambda _conn, _ticker: ([], None)
+        dv._fetch_via_app = lambda _ticker: ([], None)
+        dv._fetch_yahoo_holdings = lambda _ticker: []
+        dv._fetch_sec_series_nport_holdings = lambda _ticker: []
+        dv._fetch_sec_nport_holdings = lambda _ticker: []
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(dv, name, value)
+
+    def _self_row(self, ticker, security_type, days_old):
+        stamp = (datetime.datetime.now() - datetime.timedelta(days=days_old)).strftime("%Y-%m-%d %H:%M:%S")
+        self.conn.execute(
+            "INSERT INTO fund_holdings_meta (fund_ticker, status, source, coverage_pct, security_type, "
+            "fetched_at, updated_at) VALUES (?, 'self', 'classified', 100.0, ?, ?, ?)",
+            (ticker, security_type, stamp, stamp),
+        )
+        self.conn.commit()
+
+    def _stored_type(self, ticker):
+        return self.conn.execute(
+            "SELECT security_type FROM fund_holdings_meta WHERE fund_ticker=?", (ticker,)).fetchone()[0]
+
+    def test_a_stale_single_security_with_no_type_is_classified_again(self):
+        self._self_row("BRKB", "NONE", days_old=30)
+        result = dv.resolve_fund("BRKB", self.conn)
+        self.assertNotIn("cached", result)
+        self.assertEqual(self._stored_type("BRKB"), "EQUITY")
+
+    def test_a_fresh_single_security_is_not_asked_again(self):
+        self._self_row("BRKB", "NONE", days_old=1)
+        self.assertTrue(dv.resolve_fund("BRKB", self.conn).get("cached"))
+        self.assertEqual(self.classified, [])
+
+    def test_a_type_the_preferred_shortcut_gave_is_checked_again(self):
+        self._self_row("JEPI", "EQUITY", days_old=30)
+        self.assertNotIn("cached", dv.resolve_fund("JEPI", self.conn))
+        self.assertEqual(self.classified, ["JEPI"])
+
+    def test_an_ordinary_stock_stays_cached(self):
+        self._self_row("MSFT", "EQUITY", days_old=30)
+        self.assertTrue(dv.resolve_fund("MSFT", self.conn).get("cached"))
+        self.assertEqual(self.classified, [])
+
+
 class LookThroughAggregationTest(unittest.TestCase):
     def test_same_stock_across_two_funds_merges_into_one_slice(self):
         conn = _memory_db()
@@ -581,7 +698,10 @@ class OfficialHoldingsParserTest(unittest.TestCase):
         self.assertAlmostEqual(result["coverage_pct"], 100.0)
 
     def test_broker_normalised_preferred_share_is_not_an_undefined_fund(self):
-        self.assertEqual(dv._security_type("CODIPRB"), "EQUITY")
+        # Yahoo knows neither CODI-PB nor CODIPRB here.
+        with _yahoo_quote_types({}) as asked:
+            self.assertEqual(dv._security_type("CODIPRB"), "EQUITY")
+        self.assertEqual(asked, ["CODI-PB", "CODIPRB"])
 
     # The lsfunds.com table, trimmed: one ETF, the cash line and option legs
     # whose Ticker cells are contract ids. Counting those legs used to reject
