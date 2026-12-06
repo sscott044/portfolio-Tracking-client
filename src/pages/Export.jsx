@@ -2,6 +2,12 @@ import React, { useState, useEffect } from 'react'
 import { API_BASE } from '../config'
 import { useProfile, useProfileFetch } from '../context/ProfileContext'
 import { useCurrency } from '../context/CurrencyContext'
+import {
+  SEEKING_ALPHA_TYPE_KEYS,
+  buildSeekingAlphaQuery,
+  formatSeekingAlphaNumber,
+  subcategoryChoices,
+} from '../utils/seekingAlphaExport'
 
 export default function Export() {
   const pf = useProfileFetch()
@@ -15,6 +21,13 @@ export default function Export() {
   const [watchlistCount, setWatchlistCount] = useState(0)
   const [error, setError] = useState(null)
   const [success, setSuccess] = useState(null)
+  const [saCategory, setSaCategory] = useState('')
+  const [saSubcategory, setSaSubcategory] = useState('')
+  const [saTypes, setSaTypes] = useState(SEEKING_ALPHA_TYPE_KEYS)
+  const [saPreview, setSaPreview] = useState(null)
+  const [saPreviewError, setSaPreviewError] = useState(null)
+  const [saLoading, setSaLoading] = useState(false)
+  const saQuery = buildSeekingAlphaQuery({ category: saCategory, subcategory: saSubcategory, types: saTypes })
 
   useEffect(() => {
     pf('/api/data/stats')
@@ -26,6 +39,71 @@ export default function Export() {
       .then(d => setWatchlistCount((d.rows || []).length))
       .catch(() => setWatchlistCount(0))
   }, [pf, selection])
+
+  // Categories belong to the selected account (or are combined for an
+  // aggregate), so a filter chosen on another selection no longer applies.
+  useEffect(() => {
+    setSaCategory('')
+    setSaSubcategory('')
+  }, [selection])
+
+  useEffect(() => {
+    let cancelled = false
+    setSaPreviewError(null)
+    pf(`/api/export/seeking-alpha${saQuery ? `?${saQuery}` : ''}`)
+      .then(async r => {
+        const data = await r.json().catch(() => ({}))
+        if (!r.ok) throw new Error(data.error || 'Could not load the Seeking Alpha preview')
+        return data
+      })
+      .then(d => { if (!cancelled) setSaPreview(d) })
+      .catch(e => { if (!cancelled) { setSaPreview(null); setSaPreviewError(e.message) } })
+    return () => { cancelled = true }
+  }, [pf, saQuery])
+
+  const toggleSaType = (key) => {
+    setSaTypes(current => current.includes(key) ? current.filter(k => k !== key) : [...current, key])
+  }
+
+  const handleSeekingAlphaExport = async () => {
+    setSaLoading(true)
+    setError(null)
+    setSuccess(null)
+    try {
+      const url = `${API_BASE}/api/export/seeking-alpha/csv?${profileQueryString}${saQuery ? `&${saQuery}` : ''}`
+      const res = await fetch(url)
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || 'Export failed')
+      }
+
+      const disposition = res.headers.get('Content-Disposition') || ''
+      const match = disposition.match(/filename=([^;]+)/)
+      const filename = match ? match[1].trim() : 'seeking_alpha.csv'
+
+      const blob = await res.blob()
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      URL.revokeObjectURL(link.href)
+
+      setSuccess(`Seeking Alpha file exported as ${filename}`)
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setSaLoading(false)
+    }
+  }
+
+  const saCategories = saPreview?.categories || []
+  const saSubChoices = saCategory && saCategory !== 'uncategorized'
+    ? subcategoryChoices(saCategories, saCategory)
+    : []
+  const saRows = saPreview?.rows || []
+  const saOverLimit = saPreview && saPreview.count > saPreview.max_rows
 
   const handleExport = async (format) => {
     setLoading(format)
@@ -213,6 +291,106 @@ export default function Export() {
             </button>
           </div>
         )}
+      </div>
+
+      <div className="card" style={{ marginTop: '1.5rem' }}>
+        <h2>Export for Seeking Alpha</h2>
+        <p style={{ color: 'var(--text-dim-2)', marginBottom: '1rem' }}>
+          Download a CSV for Seeking Alpha&apos;s portfolio import (New Portfolio &rarr; Upload File):
+          Symbol, Quantity, Cost per share and purchase Date. Cost follows the cost-basis setting in the header.
+          {isAggregate && ' A ticker held in several portfolios becomes one row: shares added up, cost per share weighted by cost, earliest purchase date.'}
+        </p>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', marginBottom: '1rem' }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.85rem' }}>
+            Category
+            <select
+              value={saCategory}
+              onChange={e => { setSaCategory(e.target.value); setSaSubcategory('') }}
+            >
+              <option value="">All categories</option>
+              {saCategories.map(c => (
+                <option key={c.id} value={String(c.id)}>{c.name}</option>
+              ))}
+              <option value="uncategorized">Uncategorized</option>
+            </select>
+          </label>
+          {saSubChoices.length > 0 && (
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', fontSize: '0.85rem' }}>
+              Sub-category
+              <select value={saSubcategory} onChange={e => setSaSubcategory(e.target.value)}>
+                <option value="">All sub-categories</option>
+                {saSubChoices.map(s => (
+                  <option key={s.id} value={String(s.id)}>{s.label}</option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+
+        <fieldset style={{ border: 'none', padding: 0, margin: '0 0 1rem' }}>
+          <legend style={{ fontSize: '0.85rem', marginBottom: '0.4rem' }}>Security types</legend>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem 1.2rem' }}>
+            {(saPreview?.types || SEEKING_ALPHA_TYPE_KEYS.map(key => ({ key, label: key, count: 0 }))).map(t => (
+              <label key={t.key} style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.9rem' }}>
+                <input
+                  type="checkbox"
+                  checked={saTypes.includes(t.key)}
+                  onChange={() => toggleSaType(t.key)}
+                />
+                {t.label} <span style={{ color: 'var(--text-dim-2)' }}>({t.count})</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+
+        {saPreviewError && <div className="alert alert-error">{saPreviewError}</div>}
+
+        {saPreview && (
+          <>
+            <p style={{ color: 'var(--text-dim-2)', marginBottom: '0.6rem', fontSize: '0.9rem' }}>
+              {saPreview.count} holding{saPreview.count === 1 ? '' : 's'} will be exported.
+              {saPreview.missing_cost > 0 && ` ${saPreview.missing_cost} ha${saPreview.missing_cost === 1 ? 's' : 've'} no recorded cost; Cost is left blank for ${saPreview.missing_cost === 1 ? 'it' : 'them'}.`}
+            </p>
+            {saOverLimit && (
+              <div className="alert alert-info">
+                Seeking Alpha takes at most {saPreview.max_rows} holdings per file. Narrow the filters or split the export.
+              </div>
+            )}
+            {saRows.length > 0 && (
+              <div style={{ maxHeight: '260px', overflowY: 'auto', marginBottom: '1rem' }}>
+                <table className="data-table" style={{ width: '100%' }}>
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th style={{ textAlign: 'right' }}>Quantity</th>
+                      <th style={{ textAlign: 'right' }}>Cost</th>
+                      <th>Date</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {saRows.map(r => (
+                      <tr key={r.symbol}>
+                        <td title={r.description || ''}>{r.symbol}</td>
+                        <td style={{ textAlign: 'right' }}>{formatSeekingAlphaNumber(r.quantity, 6)}</td>
+                        <td style={{ textAlign: 'right' }}>{formatSeekingAlphaNumber(r.cost_per_share, 4)}</td>
+                        <td>{r.date}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+
+        <button
+          className="btn btn-primary"
+          onClick={handleSeekingAlphaExport}
+          disabled={saLoading || !saPreview || saPreview.count === 0}
+        >
+          {saLoading ? <><span className="spinner" /> Exporting...</> : 'Export for Seeking Alpha'}
+        </button>
       </div>
 
       <div className="card" style={{ marginTop: '1.5rem' }}>

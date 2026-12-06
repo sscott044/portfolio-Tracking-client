@@ -30416,6 +30416,305 @@ def export_holdings_csv():
                      mimetype="text/csv")
 
 
+# ── Seeking Alpha portfolio export ──────────────────────────────────────────
+#
+# Seeking Alpha's "Import portfolio from CSV" (help.seekingalpha.com, "How to
+# import/upload a portfolio using a CSV file") takes four columns, Symbol,
+# Quantity, Cost and Date (YYYY-MM-DD), with Cost per share as in its example
+# sheet, and at most 500 holdings per file.
+
+_SEEKING_ALPHA_HEADERS = ("Symbol", "Quantity", "Cost", "Date")
+_SEEKING_ALPHA_MAX_ROWS = 500
+
+# Security types, in the order the export screen lists them. The keys are
+# what ?types= takes.
+_SEEKING_ALPHA_TYPES = (
+    ("stock", "Stocks"),
+    ("etf", "ETFs"),
+    ("cef", "Closed-end funds"),
+    ("mutual_fund", "Mutual funds"),
+    ("money_market", "Money market funds"),
+    ("unknown", "Unknown type"),
+)
+_SEEKING_ALPHA_TYPE_KEYS = {key for key, _label in _SEEKING_ALPHA_TYPES}
+# Yahoo quote types (fund_holdings_meta.security_type, which the holdings
+# resolver stores for every held ticker, and security_sector_profile.quote_type)
+# and the stock-like classification_type codes, mapped to the keys above.
+_SEEKING_ALPHA_QUOTE_TYPE_KEYS = {
+    "EQUITY": "stock", "REIT": "stock", "BDC": "stock",
+    "ETF": "etf", "CEF": "cef", "MUTUALFUND": "mutual_fund", "MONEYMARKET": "money_market",
+}
+
+
+def _seeking_alpha_security_types(conn, holdings):
+    """{TICKER: type key} for the given holding dicts.
+
+    The stored quote type wins (fund_holdings_meta first, it covers every
+    resolved holding; then security_sector_profile), then the holding's own
+    classification_type, then the money-market name/ticker test the dividend
+    calendar uses. Nothing is fetched: a ticker with no stored type is
+    "unknown" rather than a network call in the middle of a download.
+    """
+    tickers = sorted({str(h.get("ticker") or "").strip().upper() for h in holdings if h.get("ticker")})
+    stored = {}
+    if tickers:
+        marks = ",".join("?" * len(tickers))
+        for sql in (
+            f"SELECT UPPER(fund_ticker) AS t, security_type AS qt FROM fund_holdings_meta WHERE UPPER(fund_ticker) IN ({marks})",
+            f"SELECT UPPER(ticker) AS t, quote_type AS qt FROM security_sector_profile WHERE UPPER(ticker) IN ({marks})",
+        ):
+            try:
+                rows = conn.execute(sql, tickers).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            for row in rows:
+                key = _SEEKING_ALPHA_QUOTE_TYPE_KEYS.get(str(row["qt"] or "").strip().upper())
+                if key and row["t"] not in stored:
+                    stored[row["t"]] = key
+    types = {}
+    for holding in holdings:
+        ticker = str(holding.get("ticker") or "").strip().upper()
+        if not ticker or ticker in types:
+            continue
+        key = stored.get(ticker)
+        if key is None:
+            key = _SEEKING_ALPHA_QUOTE_TYPE_KEYS.get(
+                str(holding.get("classification_type") or "").strip().upper()
+            )
+        if key is None and _is_money_market_holding(holding):
+            key = "money_market"
+        types[ticker] = key or "unknown"
+    return types
+
+
+def _seeking_alpha_date(value):
+    """A stored purchase date as YYYY-MM-DD, or "" when it is not a date."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%Y/%m/%d", "%m-%d-%Y"):
+        try:
+            return datetime.datetime.strptime(text[:10], fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def _combine_seeking_alpha_holdings(rows):
+    """One row per ticker across accounts: shares summed, cost per share
+    weighted by cost (total cost / total shares), earliest purchase date.
+
+    An account with no recorded cost adds its shares to the quantity but
+    stays out of the cost per share, which is then the cost of the shares
+    whose cost is known; with no known cost at all it is blank.
+    """
+    combined = {}
+    for row in rows:
+        ticker = str(row.get("ticker") or "").strip().upper()
+        qty = _num_or_zero(row.get("quantity"))
+        if not ticker or qty <= 0:
+            continue
+        merged = combined.setdefault(ticker, {
+            "ticker": ticker, "quantity": 0.0, "cost": 0.0, "costed_quantity": 0.0,
+            "date": "", "description": row.get("description"),
+            "classification_type": row.get("classification_type"), "profile_ids": set(),
+        })
+        merged["quantity"] += qty
+        cost = _num_or_zero(row.get("purchase_value"))
+        if cost > 0:
+            merged["cost"] += cost
+            merged["costed_quantity"] += qty
+        date = _seeking_alpha_date(row.get("purchase_date"))
+        if date and (not merged["date"] or date < merged["date"]):
+            merged["date"] = date
+        for key in ("description", "classification_type"):
+            if merged[key] in (None, "") and row.get(key) not in (None, ""):
+                merged[key] = row.get(key)
+        merged["profile_ids"].add(row.get("profile_id"))
+    for merged in combined.values():
+        costed = merged.pop("costed_quantity")
+        merged["cost_per_share"] = merged["cost"] / costed if costed > 0 else None
+        if costed <= 0:
+            merged["cost"] = None
+    return [combined[t] for t in sorted(combined)]
+
+
+def _seeking_alpha_category_filter(conn, is_agg, profile_ids):
+    """(categories for the filter list, {ticker: {category ids}}, sub-category matcher).
+
+    An aggregate uses the combined view the Categories and Dividend Analysis
+    pages use: categories merged by name, each ticker filed where the account
+    holding most of it files it.
+    """
+    if is_agg:
+        cats, _holdings, assignments, subs_by_cat = _combined_category_view(conn, profile_ids)
+        assignments = [dict(a) for a in assignments]
+
+        def sub_tickers(sub_ids):
+            return _combined_subcategory_ticker_set(subs_by_cat, assignments, sub_ids)
+    else:
+        pid = profile_ids[0]
+        cats = conn.execute(
+            "SELECT id, name FROM categories WHERE profile_id = ? ORDER BY sort_order, name", (pid,),
+        ).fetchall()
+        subs_by_cat = _subcategories_by_category(conn, [pid])
+        assignments = [dict(a) for a in conn.execute(
+            "SELECT ticker, category_id, subcategory_id FROM ticker_categories WHERE profile_id = ?", (pid,),
+        ).fetchall()]
+
+        def sub_tickers(sub_ids):
+            return _subcategory_ticker_set(conn, [pid], sub_ids)
+    by_ticker = {}
+    for a in assignments:
+        by_ticker.setdefault(str(a["ticker"] or "").strip().upper(), set()).add(a["category_id"])
+    categories = [
+        {"id": c["id"], "name": c["name"], "subcategories": subs_by_cat.get(c["id"], [])}
+        for c in cats
+    ]
+    return categories, by_ticker, lambda ids: {str(t).strip().upper() for t in sub_tickers(ids)}
+
+
+def _parse_id_list(raw):
+    return [int(part) for part in str(raw or "").split(",") if part.strip().lstrip("-").isdigit()]
+
+
+def _seeking_alpha_export_data():
+    """Holdings for the Seeking Alpha CSV in the current selection, filtered.
+
+    Query parameters (all optional): category (ids, or "uncategorized"),
+    subcategory (ids, nested ones included), types (type keys) and
+    exclude_mutual_funds=1. Cost per share is the purchase value under the
+    header's basis selector (basis_mode) divided by the shares.
+    """
+    is_agg, profile_ids = get_profile_filter()
+    conn = get_connection()
+    try:
+        _ensure_basis_columns(conn)
+        ph = ",".join("?" * len(profile_ids))
+        basis_total = _basis_total_expr("")
+        holdings = [dict(r) for r in conn.execute(
+            f"""SELECT profile_id, ticker, description, classification_type, quantity,
+                       {basis_total} AS purchase_value, purchase_date
+                  FROM all_account_info
+                 WHERE profile_id IN ({ph}) AND IFNULL(quantity, 0) > 0
+                 ORDER BY profile_id, ticker""",
+            list(profile_ids),
+        ).fetchall()]
+        rows = _combine_seeking_alpha_holdings(holdings)
+        categories, cats_by_ticker, sub_tickers = _seeking_alpha_category_filter(conn, is_agg, profile_ids)
+        sub_ids = _parse_id_list(request.args.get("subcategory", ""))
+        sub_keep = sub_tickers(sub_ids) if sub_ids else None
+        types_by_ticker = _seeking_alpha_security_types(conn, rows)
+    finally:
+        conn.close()
+
+    for row in rows:
+        row["type"] = types_by_ticker.get(row["ticker"], "unknown")
+
+    cat_param = [p.strip().lower() for p in request.args.get("category", "").split(",") if p.strip()]
+    cat_ids = set(_parse_id_list(",".join(cat_param)))
+    want_uncategorized = "uncategorized" in cat_param
+    if cat_param:
+        rows = [
+            r for r in rows
+            if (cats_by_ticker.get(r["ticker"], set()) & cat_ids)
+            or (want_uncategorized and not cats_by_ticker.get(r["ticker"]))
+        ]
+    if sub_keep is not None:
+        rows = [r for r in rows if r["ticker"] in sub_keep]
+
+    # Counts per type before the type filter, so the screen can show what
+    # each box would add back.
+    type_counts = {}
+    for r in rows:
+        type_counts[r["type"]] = type_counts.get(r["type"], 0) + 1
+
+    types_param = {p.strip().lower() for p in request.args.get("types", "").split(",") if p.strip()}
+    wanted_types = (types_param & _SEEKING_ALPHA_TYPE_KEYS) if types_param else set(_SEEKING_ALPHA_TYPE_KEYS)
+    if str(request.args.get("exclude_mutual_funds", "")).strip().lower() in {"1", "true", "yes", "on"}:
+        wanted_types.discard("mutual_fund")
+    rows = [r for r in rows if r["type"] in wanted_types]
+
+    return {
+        "is_aggregate": is_agg,
+        "rows": rows,
+        "categories": categories,
+        "types": [
+            {"key": key, "label": label, "count": type_counts.get(key, 0)}
+            for key, label in _SEEKING_ALPHA_TYPES
+        ],
+        "max_rows": _SEEKING_ALPHA_MAX_ROWS,
+    }
+
+
+def _format_seeking_alpha_number(value, places):
+    if value is None:
+        return ""
+    text = f"{round(float(value), places):.{places}f}".rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
+def _seeking_alpha_csv_row(row):
+    return {
+        "Symbol": row["ticker"],
+        "Quantity": _format_seeking_alpha_number(row["quantity"], 6),
+        "Cost": _format_seeking_alpha_number(row["cost_per_share"], 4),
+        "Date": row["date"],
+    }
+
+
+@app.route("/api/export/seeking-alpha", methods=["GET"])
+def export_seeking_alpha_preview():
+    """The rows the Seeking Alpha CSV would hold, plus the filter options."""
+    data = _seeking_alpha_export_data()
+    rows = [
+        {
+            "symbol": r["ticker"], "description": r["description"], "type": r["type"],
+            "quantity": r["quantity"], "cost_per_share": r["cost_per_share"], "date": r["date"],
+            "accounts": len(r["profile_ids"]),
+        }
+        for r in data["rows"]
+    ]
+    return jsonify({
+        "rows": rows,
+        "count": len(rows),
+        "missing_cost": sum(1 for r in rows if r["cost_per_share"] is None),
+        "categories": data["categories"],
+        "types": data["types"],
+        "max_rows": data["max_rows"],
+        "headers": list(_SEEKING_ALPHA_HEADERS),
+    })
+
+
+@app.route("/api/export/seeking-alpha/csv", methods=["GET"])
+def export_seeking_alpha_csv():
+    """Holdings as a CSV for Seeking Alpha's portfolio import:
+    Symbol, Quantity, Cost (per share), Date (YYYY-MM-DD)."""
+    import csv
+    from io import StringIO, BytesIO
+
+    data = _seeking_alpha_export_data()
+    buf = StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(_SEEKING_ALPHA_HEADERS), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(_seeking_alpha_csv_row(r) for r in data["rows"])
+
+    conn = get_connection()
+    try:
+        agg_id = _request_aggregate_id()
+        if agg_id is not None:
+            found = conn.execute("SELECT name FROM aggregates WHERE id = ?", (agg_id,)).fetchone()
+        else:
+            found = conn.execute("SELECT name FROM profiles WHERE id = ?", (get_profile_id(),)).fetchone()
+    finally:
+        conn.close()
+    label = re.sub(r"[^A-Za-z0-9_-]+", "_", (found["name"] if found else "portfolio")).strip("_") or "portfolio"
+    out = BytesIO(buf.getvalue().encode("utf-8"))
+    return send_file(out, as_attachment=True,
+                     download_name=f"seeking_alpha_{label}.csv",
+                     mimetype="text/csv")
+
+
 _TRANSACTION_EXPORT_HEADERS = [
     "Transaction ID", "Profile", "Ticker", "Type", "Date", "Same-day Order", "Shares",
     "Price/Share", "Fees", "Realized Gain", "Dividend Amount", "Ex Date",
